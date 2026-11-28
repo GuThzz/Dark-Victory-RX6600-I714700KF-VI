@@ -625,6 +625,29 @@ impl Layout {
             .min(self.size)
     }
 
+    /// Conservative source span for one independently addressable
+    /// subresource. Packed mips share the entire tail's source span.
+    /// 3D slabs and multisampled storage use the whole-texture path.
+    pub fn subresource_span(&self, mip: u32, slice: u32) -> Option<std::ops::Range<usize>> {
+        if slice >= self.slices || self.desc.dimension == Dimension::Tex3d
+            || self.thick || self.desc.samples != 1 || !self.addressable()
+        {
+            return None;
+        }
+        let mip = self.mips.get(mip as usize)?;
+        let start = mip.offset;
+        let end = if mip.tail.is_some() {
+            start.checked_add(self.alignment)?
+        } else {
+            self.mips.iter().map(|m| m.offset).filter(|&offset| offset > start).min().unwrap_or(self.slice_size)
+        };
+        if start >= end || end > self.slice_size {
+            return None;
+        }
+        let base = u64::from(slice).checked_mul(self.slice_size)?;
+        Some(usize::try_from(base.checked_add(start)?).ok()?..usize::try_from(base.checked_add(end)?).ok()?)
+    }
+
     /// Copies one subresource out of tiled memory (the whole texture,
     /// [`Layout::size`] bytes, or the [`Layout::bytes_from`] of the mip)
     /// into linear rows: mip `mip` of array slice
@@ -1186,6 +1209,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn changed_mip_and_array_slice_match_a_full_detile() {
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_64KB_D] {
+            let layout = Layout::new(&Desc { depth: 2, ..desc(128, 128, 8, 16, swizzle) }).unwrap();
+            let mut tiled = vec![0; layout.size as usize];
+            let subresources: Vec<_> = (0..layout.slices)
+                .flat_map(|slice| (0..layout.desc.mips).map(move |mip| (slice, mip)))
+                .collect();
+            let detile = |source: &[u8], slice: u32, mip: u32| {
+                let m = &layout.mips[mip as usize];
+                let pitch = m.width as usize * layout.desc.element_bytes as usize;
+                let bytes = pitch * m.height as usize;
+                let mut linear = vec![0; bytes];
+                layout.detile(source, mip, slice, &mut linear, pitch, bytes).unwrap();
+                linear
+            };
+            let full = |source: &[u8]| subresources.iter().map(|&(slice, mip)| detile(source, slice, mip)).collect::<Vec<_>>();
+            let old = full(&tiled);
+            let changed = layout.subresource_span(0, 1).unwrap();
+            for (index, byte) in tiled[changed.clone()].iter_mut().enumerate() {
+                *byte = (index % 251 + 1) as u8;
+            }
+            let mut incremental = old.clone();
+            for (index, &(slice, mip)) in subresources.iter().enumerate() {
+                let span = layout.subresource_span(mip, slice).unwrap();
+                if span.start < changed.end && span.end > changed.start {
+                    incremental[index] = detile(&tiled, slice, mip);
+                }
+            }
+            assert_ne!(incremental, old);
+            assert_eq!(incremental, full(&tiled));
+        }
+    }
+
     /// A 256x256 BC7 chain in 64 KiB `D`: one tail block holding mips 1-8,
     /// then mip 0; mip 1 sits at x = 32 elements, 32 KiB into the tail.
     #[test]
@@ -1194,6 +1251,11 @@ mod tests {
         assert_eq!(l.first_tail_mip, 1);
         assert_eq!(l.size, 2 * 65536);
         assert_eq!(l.mips[0].offset, 65536);
+        assert_eq!(l.subresource_span(0, 0), Some(65536..131072));
+        for mip in 1..9 {
+            assert_eq!(l.subresource_span(mip, 0), Some(0..65536));
+        }
+        assert_eq!(l.subresource_span(0, 1), None);
         assert_eq!(
             l.mips[1].tail,
             Some(Tail {

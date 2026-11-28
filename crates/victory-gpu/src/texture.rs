@@ -47,6 +47,7 @@ pub(crate) struct Staging {
     data: *mut u8,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
+    source_spans: Vec<Option<std::ops::Range<usize>>>,
     layout: victory_formats::texture::Layout,
     /// Mips per array slice, of the title's texture.
     mips: u32,
@@ -98,6 +99,7 @@ pub(crate) struct Staging {
 #[derive(Default)]
 struct Last {
     hash: Option<Digest>,
+    staged_versions: Vec<Option<blake3::Hash>>,
     /// Fingerprint of the bytes recorded for an indexed upload.
     indexed_fingerprint: Option<u64>,
     asked: u64,
@@ -1143,7 +1145,7 @@ impl Staging {
         };
         let minimum = self.layout.bytes_from(self.mips - 1).min(self.read as u64) as usize;
         with_indexed_snapshot(self.memory, self.read, minimum, mapping, |read| {
-            if !self.detile(read) {
+            if !self.detile(read, &mut last) {
                 return false;
             }
             let hash = digest(read);
@@ -1275,7 +1277,7 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                self.detile(read, last);
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1368,7 +1370,7 @@ impl Staging {
                 }
                 // A readable mip filled with zeros is valid texture data.
                 last.hash = Some(hash);
-                self.detile(read);
+                self.detile(read, last);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1392,7 +1394,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(tiled);
+                self.detile(tiled, last);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1415,10 +1417,10 @@ impl Staging {
             with_read(size, |snapshot| {
                 snapshot.copy_from_slice(tiled);
                 drop(mapped_guard);
-                self.detile(snapshot);
+                self.detile(snapshot, last);
             });
         } else {
-            self.detile(tiled);
+            self.detile(tiled, last);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1441,7 +1443,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(read);
+                self.detile(read, last);
             }
             true
         });
@@ -1482,7 +1484,7 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
-                self.detile(read);
+                self.detile(read, last);
             }
             got
         });
@@ -1499,8 +1501,11 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) -> bool {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn detile(&self, tiled: &[u8], last: &mut Last) -> bool {
+        let incremental = !self.source_spans.is_empty();
+        if incremental && last.staged_versions.is_empty() {
+            last.staged_versions.resize(self.source_spans.len(), None);
+        }
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -1523,7 +1528,23 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        let mut changed = false;
+        // The packed tail can serve several adjacent subresources. Hash
+        // its shared bytes once. A change refreshes the entire group.
+        let mut previous: Option<(&std::ops::Range<usize>, blake3::Hash)> = None;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            let version = self.source_spans.get(i).and_then(Option::as_ref).and_then(|span| {
+                if let Some((old, hash)) = previous && old == span {
+                    return Some(hash);
+                }
+                let hash = blake3::hash(tiled.get(span.clone())?);
+                previous = Some((span, hash));
+                Some(hash)
+            });
+            if version.is_some_and(|hash| last.staged_versions[i] == Some(hash)) {
+                continue;
+            }
+            changed = true;
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
@@ -1546,8 +1567,17 @@ impl Staging {
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
+                last.hash = None;
+                last.staged_versions.clear();
+                self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                 return false;
             }
+            if incremental {
+                last.staged_versions[i] = version;
+            }
+        }
+        if changed {
+            self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         true
     }
@@ -1962,6 +1992,14 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    let source_spans = if !on_demand && read >= 256 << 10 && footprints.len() > 1 {
+        let levels = mips - first;
+        (0..footprints.len() as u32)
+            .map(|index| layout.subresource_span(first + index % levels, index / levels))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let s = Arc::new(Staging {
         buffer,
         base,
@@ -1971,6 +2009,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         data,
         footprints,
         rows,
+        source_spans,
         layout,
         mips,
         first,
