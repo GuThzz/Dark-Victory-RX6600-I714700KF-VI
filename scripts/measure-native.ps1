@@ -5,7 +5,8 @@ param(
     [ValidateRange(0, 3600)]
     [int]$OffsetSeconds = 5,
     [ValidateRange(1, 3600)]
-    [int]$DurationSeconds = 45
+    [int]$DurationSeconds = 45,
+    [switch]$FromFirstNativeSample
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,9 +15,14 @@ $log = Join-Path $Run 'console.log'
 $ansi = [regex]::new('\x1b\[[0-?]*[ -/]*[@-~]')
 $pattern = '^(?<utc>\d{4}-\d\d-\d\dT\S+Z)\s.+?native present samples \(us\).*?samples=\['
 $first = Select-String -LiteralPath $log -Pattern 'ffx: first upscale recorded on the host GPU' -Context 0,3 | Select-Object -First 1
-if (-not $first) { throw 'The first real FidelityFX dispatch has not been recorded.' }
 if (-not $PSBoundParameters.ContainsKey('FromUtc')) {
-    $anchor = [DateTimeOffset]::Parse(($ansi.Replace($first.Line, '') -split '\s+')[0], $culture)
+    $entry = if ($FromFirstNativeSample) {
+        Select-String -LiteralPath $log -SimpleMatch 'native present samples (us)' | Select-Object -First 1
+    } else {
+        $first
+    }
+    if (!$entry) { throw 'The requested timing anchor has not been recorded. Use -FromUtc to select a route marker.' }
+    $anchor = [DateTimeOffset]::Parse(($ansi.Replace($entry.Line, '') -split '\s+')[0], $culture)
     $FromUtc = $anchor.AddSeconds($OffsetSeconds)
 }
 $until = $FromUtc.AddSeconds($DurationSeconds)
@@ -57,6 +63,11 @@ try {
 if ($intervals.Count -eq 0) { throw 'No native present intervals in the requested window.' }
 $intervals.Sort()
 $sum = ($intervals | Measure-Object -Sum).Sum
+$slowCount = [int][math]::Ceiling($intervals.Count / 100.0)
+$slowSum = 0.0
+for ($i = $intervals.Count - $slowCount; $i -lt $intervals.Count; $i++) {
+    $slowSum += $intervals[$i]
+}
 function Get-NativePercentileMs([double]$percentile) {
     $index = [int][math]::Ceiling($intervals.Count * $percentile) - 1
     [math]::Round($intervals[$index] / 1000.0, 2)
@@ -79,6 +90,7 @@ $memory = @(Import-Csv -LiteralPath (Join-Path $Run 'memory.csv'))
     SampleUntilUtc = $lastSample
     NativeFrames = $intervals.Count
     NativeFps = [math]::Round($intervals.Count * 1e6 / $sum, 2)
+    NativeOnePercentLowFps = [math]::Round($slowCount * 1e6 / $slowSum, 2)
     NativeP50Ms = Get-NativePercentileMs 0.50
     NativeP95Ms = Get-NativePercentileMs 0.95
     NativeP99Ms = Get-NativePercentileMs 0.99
