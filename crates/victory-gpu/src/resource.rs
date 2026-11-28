@@ -1229,6 +1229,8 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    evicted_at: std::sync::atomic::AtomicU64,
+    short_reuses: std::sync::atomic::AtomicU32,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1636,6 +1638,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
+        let eviction = r.host.evicted_at.swap(0, Relaxed);
+        if eviction != 0 {
+            if crate::host::coarse_ms().saturating_sub(eviction) < 30_000 {
+                let reuses = r.host.short_reuses.load(Relaxed);
+                r.host.short_reuses.store((reuses + 1).min(3), Relaxed);
+                SOON_RECREATED.fetch_add(1, Relaxed);
+            } else {
+                r.host.short_reuses.store(0, Relaxed);
+            }
+        }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
@@ -2025,6 +2037,17 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
+/// Recent churn earns a longer stay. Eligibility still uses the existing
+/// frame-age and ownership checks. The protection is bounded.
+#[cfg(windows)]
+fn eviction_age(host: &Hosted, baseline: u64) -> u64 {
+    let reuses = host.short_reuses.load(std::sync::atomic::Ordering::Relaxed);
+    baseline.saturating_mul(1 + u64::from(reuses))
+}
+
+#[cfg(windows)]
+pub(crate) static SOON_RECREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
@@ -2061,6 +2084,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let mut retired = Vec::new();
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -2069,7 +2093,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, eviction_age(&r.host, idle_ms), IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
@@ -2105,13 +2129,14 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        let idle = eviction_age(&r.host, idle_ms);
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                crate::host::long_ago(r.host.used.load(Relaxed), idle, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2120,13 +2145,14 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.gone.store(true, Relaxed);
+                r.host.evicted_at.store(crate::host::coarse_ms().max(1), Relaxed);
                 made.take()
             } else {
                 None
             }
         };
-        if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
+        if let Some((host, twin)) = gone {
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2134,8 +2160,12 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            retired.push((host, twin));
         }
+    }
+    drop(all);
+    for pair in retired {
+        crate::host::retire(pair);
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -2801,6 +2831,8 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
+            evicted_at: std::sync::atomic::AtomicU64::new(0),
+            short_reuses: std::sync::atomic::AtomicU32::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
