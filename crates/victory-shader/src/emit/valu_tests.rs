@@ -2010,6 +2010,33 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         eprintln!("no RDNA card; skipped");
         return;
     }
+    assert_rdna_forms();
+}
+
+#[test]
+#[ignore = "requires a physical AMD Radeon RX 6600"]
+fn rx6600_shader_conformance() {
+    use windows::Win32::Graphics::Dxgi::*;
+
+    let host = Host::new(false).expect("D3D12 hardware device");
+    // SAFETY: the LUID belongs to the live device being tested.
+    let adapter = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+        adapter.GetDesc1().unwrap()
+    };
+    assert_eq!((adapter.VendorId, adapter.DeviceId), (0x1002, 0x73ff));
+    assert!(rdna_card(), "the console forms require wave32 and wave64");
+    let name = String::from_utf16_lossy(&adapter.Description);
+    eprintln!("hardware conformance on {}", name.trim_end_matches('\0'));
+
+    assert_rdna_forms();
+    tbuffer_d16_loads_pack_two_channels_per_dword();
+    v_med3_f16_matches_rdna2_with_nan();
+    ds_min_max_f32_are_atomic_across_waves();
+}
+
+fn assert_rdna_forms() {
     const ONE: u16 = 242;
     const MINUS_ONE: u16 = 243;
     let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
@@ -2049,6 +2076,7 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             written.push(shader.dxil.clone());
             let mut all = Vec::new();
             run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            assert_eq!(all.len(), cases.len(), "the hardware probe must execute every case");
             got.push(all);
         }
         assert_ne!(written[0], written[1], "{name}: written alike");
