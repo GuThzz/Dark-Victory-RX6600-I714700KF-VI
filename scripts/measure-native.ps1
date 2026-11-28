@@ -57,7 +57,10 @@ try {
 if ($intervals.Count -eq 0) { throw 'No native present intervals in the requested window.' }
 $intervals.Sort()
 $sum = ($intervals | Measure-Object -Sum).Sum
-$p95 = $intervals[[int][math]::Ceiling($intervals.Count * 0.95) - 1]
+function Get-NativePercentileMs([double]$percentile) {
+    $index = [int][math]::Ceiling($intervals.Count * $percentile) - 1
+    [math]::Round($intervals[$index] / 1000.0, 2)
+}
 function Get-CpuCallUs($entry) {
     if (!$entry) { return $null }
     $text = $ansi.Replace((@($entry.Line) + $entry.Context.PostContext -join ' '), '')
@@ -76,7 +79,9 @@ $memory = @(Import-Csv -LiteralPath (Join-Path $Run 'memory.csv'))
     SampleUntilUtc = $lastSample
     NativeFrames = $intervals.Count
     NativeFps = [math]::Round($intervals.Count * 1e6 / $sum, 2)
-    NativeP95Ms = [math]::Round($p95 / 1000.0, 2)
+    NativeP50Ms = Get-NativePercentileMs 0.50
+    NativeP95Ms = Get-NativePercentileMs 0.95
+    NativeP99Ms = Get-NativePercentileMs 0.99
     NativeWorstMs = [math]::Round($intervals[$intervals.Count - 1] / 1000.0, 2)
     FirstUpscaleCpuMs = $(if ($null -ne $firstCall) { [math]::Round($firstCall / 1000.0, 2) })
     WarmupCpuMs = $(if ($null -ne $warmCall) { [math]::Round($warmCall / 1000.0, 2) })

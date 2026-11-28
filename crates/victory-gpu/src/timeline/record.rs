@@ -65,6 +65,7 @@ const STACKS: usize = 1 << 16;
 pub(super) const DEPTH: usize = 14;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static CAPTURE: AtomicUsize = AtomicUsize::new(0);
 static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
@@ -97,6 +98,10 @@ pub(super) fn micros(ticks: u64) -> u64 {
 #[inline(always)]
 pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+pub(crate) fn capture_epoch() -> usize {
+    CAPTURE.load(Ordering::Relaxed)
 }
 
 pub(super) fn thread() -> u32 {
@@ -443,6 +448,7 @@ struct Asked {
     after: Vec<f64>,
     frames: u64,
     started: std::time::Instant,
+    from_gameplay: bool,
 }
 
 /// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
@@ -479,6 +485,7 @@ fn asked() -> Option<&'static Asked> {
                 after,
                 frames: frames.clamp(1, 60),
                 started: std::time::Instant::now(),
+                from_gameplay: crate::switch::on("VICTORY_TIMELINE_FROM_GAMEPLAY"),
             })
         })
         .as_ref()
@@ -498,6 +505,8 @@ struct Stage {
     made: usize,
     writing: bool,
     before: Option<super::report::Threads>,
+    previous_draws: u64,
+    gameplay_started: Option<std::time::Instant>,
 }
 
 /// The title's present came back.
@@ -512,12 +521,29 @@ pub(crate) fn presented() {
         made: 0,
         writing: false,
         before: None,
+        previous_draws: 0,
+        gameplay_started: None,
     });
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(&after) = asked.after.get(stage.made) else {
         return;
     };
-    if stage.writing || asked.started.elapsed().as_secs_f64() < after {
+    let elapsed = if asked.from_gameplay {
+        if stage.gameplay_started.is_none() {
+            let draws = crate::draw::drawn();
+            let in_frame = draws.saturating_sub(stage.previous_draws);
+            stage.previous_draws = draws;
+            if in_frame < 100 {
+                return;
+            }
+            stage.gameplay_started = Some(std::time::Instant::now());
+            tracing::info!(draws = in_frame, "the gameplay timeline clock started");
+        }
+        stage.gameplay_started.unwrap().elapsed()
+    } else {
+        asked.started.elapsed()
+    };
+    if stage.writing || elapsed.as_secs_f64() < after {
         return;
     }
     if !stage.ready {
@@ -593,6 +619,7 @@ pub(super) fn make_room() {
 
 /// Recording starts.
 pub(super) fn begin() {
+    CAPTURE.fetch_add(1, Ordering::Relaxed);
     ON.store(true, Ordering::SeqCst);
 }
 

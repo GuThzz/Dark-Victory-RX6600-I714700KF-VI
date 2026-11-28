@@ -13,6 +13,18 @@ impl Random {
     }
 }
 
+/// A block is taken only when every piece names the same live copy.
+#[test]
+fn landing_notes_require_one_non_null_copy_per_block() {
+    let copies = [const { std::mem::MaybeUninit::<crate::shadow::Shadow>::uninit() }; 2];
+    let [first, second] = copies.each_ref().map(std::mem::MaybeUninit::as_ptr);
+    assert_eq!(common_copy(&[]), None);
+    assert_eq!(common_copy(&[(7, std::ptr::null())]), None);
+    assert_eq!(common_copy(&[(7, first), (7, first)]), Some(first));
+    assert_eq!(common_copy(&[(7, first), (7, second)]), None);
+    assert_eq!(common_copy(&[(7, first), (7, std::ptr::null())]), None);
+}
+
 /// View memory as the runtime makes the title's: a view of a section, noted
 /// as it notes it. Kept: the journal of what was written (`crate::watch`)
 /// knows its addresses, which must not become another test's fresh memory.

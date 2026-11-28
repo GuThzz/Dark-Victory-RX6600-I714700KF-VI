@@ -99,9 +99,11 @@ cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path-to-your-title-executable>
 ```
 
-The Series S profile defaults to Full HD borderless, 1 MiB memory windows
-for sized requests, compact tails and shader warm-up. It uses FSR 4 and
-frame generation when the signed AMD SDK 2.4 is available. Pass
+The Series S performance profile defaults to Full HD borderless,
+shader warm-up, Stage 3 submission, in-place buffers and recorded buffer
+dependencies. It uses FSR 4 and frame generation when the signed AMD
+SDK 2.4 is available. Pass an external session's active settings XML with
+\`-SettingsFile\` to apply Ultra Low graphics and FSR Quality to that copy. Pass
 `-FidelityFxDir <path-to-signedbin>` to select your SDK installation.
 `-Native` selects the original path, `-NoFrameGeneration` keeps
 FidelityFX upscaling active, and `-Windowed` opens a window up to 1600×900.

@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{BufferBinding, HostShader, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -177,7 +177,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -268,6 +268,19 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    if let Some(writes) = &s.buffer_writes {
+        word(&mut out, writes.len() as u32);
+        for binding in writes {
+            let (slot, dword) = match *binding {
+                BufferBinding::Root(slot) => (slot, u32::MAX),
+                BufferBinding::Table { slot, dword } => (slot, dword),
+            };
+            word(&mut out, u32::from(slot));
+            word(&mut out, dword);
+        }
+    } else {
+        word(&mut out, u32::MAX);
+    }
     out
 }
 
@@ -336,6 +349,26 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()?;
+    let buffer_writes = if n == u32::MAX {
+        None
+    } else {
+        let mut writes = Vec::with_capacity((n as usize).min(256));
+        for _ in 0..n {
+            let slot = u8::try_from(r.word()?).ok()?;
+            let dword = r.word()?;
+            let binding = match dword {
+                u32::MAX => BufferBinding::Root(slot),
+                d if d.is_multiple_of(8) => BufferBinding::Table { slot, dword },
+                _ => return None,
+            };
+            if writes.last().is_some_and(|prev| *prev >= binding) {
+                return None;
+            }
+            writes.push(binding);
+        }
+        Some(writes)
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -346,6 +379,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        buffer_writes,
     })
 }
 
@@ -380,6 +414,10 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            buffer_writes: Some(vec![
+                BufferBinding::Root(1),
+                BufferBinding::Table { slot: 2, dword: 8 },
+            ]),
         }
     }
 

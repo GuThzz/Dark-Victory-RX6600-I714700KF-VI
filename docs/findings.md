@@ -109,3 +109,59 @@ each commit naming its source. In short:
 - Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
   constant buffer bookkeeping (romainhedouin).
 - ZJOU: render targets not set again; some shader corrections are being looked at.
+
+## RX 6600 stable-build session (2026-11-26)
+
+This is a different machine from the measurements above: i7-14700KF, Radeon RX 6600,
+Series S profile, 1920x1080 windowed, no FPS cap. Run:
+`20fps-fullhd-20261126-171854-419`.
+
+- Binary SHA-256:
+  `EAD094609C4794E551B6285D02804CD0D54682198D41CC14D6B7FF81617E43E8`.
+- Duration: 445.9 s, with 212 memory samples. The range-proof/wide-copy experiment
+  was fully reverted before this run; the launcher no longer sets
+  `VICTORY_RANGE_PROOFS` or `VICTORY_WIDE_COPY`. The restored workspace passed 346
+  tests.
+- `host-pipelines.bin` loaded at 359,740 bytes and was saved at 385,144 and then
+  396,386 bytes. The last save reported 252 made, 2,806 loaded and 3,058 started
+  early. The driver warm-up processed 3,056 used pipelines in 196 s with no missing
+  host pipeline, but did not itself rewrite the serialized library. The recovery
+  coincided with the in-game rebuild. The rebuilt file is still 2,190 bytes below
+  the pre-regression 398,576-byte library, so its completeness is not proven.
+- The full log has 81 FPS samples. Of these, 44 were in the 8-11 FPS band: mean
+  9.7 FPS and 103.7 ms/frame. This is a selected band, not a whole-run average. The
+  last 12 samples still ranged from 4.6 to 10.2 FPS.
+- The final 45 present windows (20:22:05-20:25:57 UTC) covered 2,181 intervals.
+  None was within 50 ms. Their P95 ranged from 107.9 to 613.4 ms, averaging
+  160.0 ms. The 20 FPS target was not reached.
+
+Mean costs over those final 45 frame samples:
+
+| What | Mean |
+|---|---:|
+| Preparing | 77.6 ms |
+| Copies | 35.2 ms, 124.4 MB |
+| Copying back | 39.2 ms, 45.6 MB |
+| Draws | 5,094/frame |
+
+These figures overlap and do not add up. One representative sample at 20:25:36 UTC
+was 8.4 FPS and 119.1 ms/frame: 85.1 ms preparing, copies 39.4 ms/128.4 MB, textures
+1.4 ms/31.4 MB, copying back 45.9 ms/53.2 MB, and 3,114 draws/frame. Whole copies of
+unwatched memory cost 11.4 ms/frame in 45 ranges; the largest was
+`0x13294860000+0x1412200`, 2.0x/frame, 42.09 MB/frame and 11.31 ms/frame.
+
+Memory headroom was critical: peak private 20,021 MiB, peak resident 18,528 MiB,
+only 102 MiB physical RAM available at the low point and 317 MiB commit available.
+This may contribute to the late-session slowdown, but the run does not prove it.
+
+The window did not answer `CloseMainWindow()` within 10 s and was ended with
+`Stop-Process -Force`; `outcome.txt` therefore records `exit_code=-1`. This was not a
+clean-exit validation.
+
+**Conclusion.** The restored build is functionally stable relative to the 1 FPS
+regression, and performance recovered to roughly 10 FPS after the pipeline library
+was rebuilt. It is not stable at 20 FPS, and its P95 is far above 50 ms. Copies,
+readback and memory coherence remain the measured walls. Fresh range proofs were
+still disabled (`0 checks, 0 reused, 0 invalidated`). The next controlled A/B should
+first verify pipeline-library completeness and preserve it, then isolate the large
+unwatched copy and readback costs rather than combining experiments.

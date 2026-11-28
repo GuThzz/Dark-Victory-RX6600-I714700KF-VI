@@ -19,6 +19,7 @@
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
 
+use super::coherence::Metric;
 use super::*;
 use crate::shadow::Shadow;
 
@@ -115,6 +116,7 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    local: Option<super::gpu_upload::LocalBuffer>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -197,25 +199,27 @@ fn on_card() -> bool {
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     if let Some(memory) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size) {
+        coherence::add(Metric::PoolHit, 1);
         return Some(memory);
     }
+    coherence::add(Metric::PoolMiss, 1);
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() {
-        host.mapped_card_buffer(size, false)
-    } else {
-        None
-    };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
+    let local = on_card()
+        .then(|| super::gpu_upload::allocate(host, size, super::gpu_upload::Usage::TransportSource))
+        .flatten();
+    let mapped = local.as_ref().map(|memory| (memory.buffer.clone(), memory.data as *mut u8));
+    let Some((buffer, data)) = mapped.or_else(|| host.upload_buffer(size)) else {
+        coherence::add(Metric::AllocFail, 1);
+        return None;
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
         data: data as usize,
         size,
+        local,
     })
 }
 
@@ -333,7 +337,7 @@ struct UploadBatch<'a> {
 impl<'a> UploadBatch<'a> {
     fn plan(copies: impl Iterator<Item = (usize, &'a [(usize, usize)])>) -> Self {
         let mut out = Self {
-            copies: Vec::new(),
+            copies: Vec::with_capacity(copies.size_hint().0),
             work: Vec::new(),
             size: 0,
             bulk_bytes: 0,
@@ -394,25 +398,40 @@ pub(super) fn take(
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
+    if pass(host).is_none() {
+        coherence::add(Metric::ScatterUnavailable, 1);
+        return None;
+    }
+    let planning = coherence::time(Metric::PlanNs);
     let batch = UploadBatch::plan(
         dirty
             .iter()
             .map(|(shadow, ranges)| (shadow.card_data() as usize, ranges.as_slice())),
     );
+    drop(planning);
     if batch.size == 0 {
         return None;
     }
     let memory = memory(host, batch.size)?;
     let filling = std::time::Instant::now();
+    let filling_cost = coherence::time(Metric::FillNs);
     // Both bulk and scatter jobs write disjoint ranges of the same upload
     // buffer. All work joins before the GPU can see the snapshot.
-    let fill = |i: usize| unsafe { batch.work[i].fill(memory.data) };
+    let fill = |i: usize| {
+        // SAFETY: the planner assigns disjoint upload regions to the jobs.
+        unsafe { batch.work[i].fill(memory.data) };
+        if memory.local.is_some() {
+            super::gpu_upload::publish_writes();
+        }
+    };
     if batch.size >= 256 << 10 {
         crate::land::each_under(batch.work.len(), &fill);
     } else {
         (0..batch.work.len()).for_each(fill);
     }
+    drop(filling_cost);
+    coherence::add(Metric::UploadBytes, batch.size);
+    coherence::add(Metric::ScatterWords, batch.words);
     STATS[0].fetch_add(batch.bulk_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(batch.bulk_runs, Ordering::Relaxed);
     STATS[2].fetch_add(batch.words, Ordering::Relaxed);
@@ -442,7 +461,10 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
+        let mut copies = 0;
+        let mut dispatches = 0;
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            copies += copy.runs.len() as u64;
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
                 unsafe {
@@ -497,6 +519,7 @@ impl Own {
                         let constants = [at as u32 + done * 8, n];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(n.div_ceil(64), 1, 1);
+                        dispatches += 1;
                         done += n;
                     }
                 }
@@ -505,6 +528,9 @@ impl Own {
                 list.ResourceBarrier(&last);
             }
         }
+        coherence::add(Metric::Copies, copies);
+        coherence::add(Metric::Dispatches, dispatches);
+        coherence::add(Metric::Barriers, (first.len() + last.len()) as u64);
     }
 
     /// The memory, to be kept until the submission has run.

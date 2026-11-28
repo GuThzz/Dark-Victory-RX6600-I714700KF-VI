@@ -2004,6 +2004,8 @@ impl ValueWait {
         let met = self.holds();
         #[cfg(all(windows, feature = "diagnostics"))]
         {
+            let (address, bytes) = self.place();
+            crate::host::publication::memory("queue memory value check", address, bytes, Some(met));
             use crate::copystat::{C, add};
             add(C::WaitChecks, 1);
             add(C::WaitCheckNs, started.elapsed().as_nanos() as u64);

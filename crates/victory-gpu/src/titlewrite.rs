@@ -194,9 +194,11 @@ pub(crate) unsafe fn put(to: *mut u8, from: *const u8, n: usize) {
         }
         if n == 0 || !copies_on() || !crate::watch::guards_any(to as usize, n) || overlap(to as usize, from as usize, n) {
             std::ptr::copy(from, to, n);
+            crate::port_descriptors::mark(to as u64, n);
             return;
         }
         in_pieces(to as usize, n, |_, _, _| false, |at, offset, len| std::ptr::copy_nonoverlapping(from.add(offset), at as *mut u8, len));
+        crate::port_descriptors::mark(to as u64, n);
     }
 }
 
@@ -396,6 +398,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         return false;
     }
     context.Rip += store.len as u64;
+    crate::port_descriptors::mark(store.at as u64, store.size);
     site.fetch_add(1, Relaxed);
     add(3);
     #[cfg(feature = "diagnostics")]

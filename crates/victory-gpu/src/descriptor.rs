@@ -202,10 +202,28 @@ fn sync_early() -> Option<std::time::Duration> {
 #[cfg(windows)]
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
-/// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
-/// when this returns.
+/// The last requested round in which each heap was fully reconciled. A submit
+/// waits for the heaps it binds, not for unrelated heaps later in the round.
 #[cfg(windows)]
-pub(crate) struct SyncedHeaps(Option<u64>);
+static HEAP_SYNCED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// [`sync_heaps`], begun; done when the heaps this submission uses are done, or
+/// when the whole round is done.
+#[cfg(windows)]
+pub(crate) struct SyncedHeaps {
+    round: Option<u64>,
+    heaps: Vec<usize>,
+}
+
+#[cfg(windows)]
+fn heap_synced(heap: usize, round: u64) {
+    if round == 0 {
+        return;
+    }
+    HEAP_SYNCED.lock().unwrap_or_else(|e| e.into_inner()).insert(heap, round);
+    SYNC_ROUNDS.1.notify_all();
+}
 
 #[cfg(windows)]
 fn start_sync_worker() -> bool {
@@ -244,6 +262,10 @@ fn start_sync_worker() -> bool {
                         break;
                     }
                 }
+                let mine = if asked { r.0 } else { 0 };
+                let required = asked.then(|| {
+                    SYNC_REQUIRED.lock().unwrap_or_else(|e| e.into_inner()).remove(&mine).unwrap_or_default()
+                });
                 drop(r);
                 let _over = asked.then(|| {
                     last = std::time::Instant::now();
@@ -251,7 +273,7 @@ fn start_sync_worker() -> bool {
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
-                let _ = std::panic::catch_unwind(sync_heaps);
+                let _ = std::panic::catch_unwind(|| sync_heaps(mine, required.as_deref().unwrap_or(&[])));
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
@@ -274,28 +296,47 @@ pub(crate) fn prefetch_heap_sync() {
 }
 
 #[cfg(windows)]
-pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
+static SYNC_REQUIRED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<usize>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(windows)]
+pub(crate) fn begin_sync_heaps(runs: &[&crate::host::HostList]) -> SyncedHeaps {
+    let mut heaps = Vec::new();
+    for list in runs {
+        for heap in list.descriptor_heaps() {
+            if !heaps.contains(&heap) {
+                heaps.push(heap);
+            }
+        }
+    }
     if !start_sync_worker() {
-        sync_heaps();
-        return SyncedHeaps(None);
+        sync_heaps(0, &[]);
+        return SyncedHeaps { round: None, heaps };
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
     rounds.0 += 1;
     let mine = rounds.0;
+    SYNC_REQUIRED.lock().unwrap_or_else(|e| e.into_inner()).insert(mine, heaps.clone());
     drop(rounds);
     SYNC_ROUNDS.1.notify_all();
-    SyncedHeaps(Some(mine))
+    SyncedHeaps { round: Some(mine), heaps }
 }
 
 #[cfg(windows)]
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
-        let Some(mine) = self.0 else {
+        let Some(mine) = self.round else {
             return;
         };
         let began = std::time::Instant::now();
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
+            let done = HEAP_SYNCED.lock().unwrap_or_else(|e| e.into_inner());
+            let ready = self.heaps.is_empty() || self.heaps.iter().all(|heap| done.get(heap).copied().unwrap_or(0) >= mine);
+            drop(done);
+            if ready {
+                break;
+            }
             rounds = SYNC_ROUNDS.1.wait(rounds).unwrap_or_else(|e| e.into_inner());
         }
         drop(rounds);
@@ -313,7 +354,7 @@ impl Drop for SyncedHeaps {
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
-pub(crate) fn sync_heaps() {
+pub(crate) fn sync_heaps(round: u64, required: &[usize]) {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;
@@ -327,7 +368,11 @@ pub(crate) fn sync_heaps() {
     let mut wait: Vec<u32> = Vec::new();
     let frame = crate::frame::current();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    for &(start, end, at) in heaps.iter() {
+    let mut order: Vec<_> = heaps.iter().copied().collect();
+    if !required.is_empty() {
+        order.sort_by_key(|&(_, _, at)| if required.contains(&at) { 0 } else { 1 });
+    }
+    for (start, end, at) in order {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
         // Heaps allocated by the host are written through descriptor APIs,
@@ -385,6 +430,17 @@ pub(crate) fn sync_heaps() {
             }
         };
         spent[0] += since(began);
+        let marked_slots = marked.as_ref().map_or_else(Vec::new, |ranges| {
+            let mut slots = Vec::with_capacity(ranges.len());
+            for &(from, to) in ranges {
+                let first = ((from.max(start as usize) - start as usize) / step as usize) as u32;
+                let last = ((to.min(end as usize).max(start as usize) - start as usize).div_ceil(step as usize)) as u32;
+                if first < last {
+                    slots.push((first.min(mirrored_count), last.min(mirrored_count)));
+                }
+            }
+            slots
+        });
         if let Some(marked) = marked {
             taken.extend(marked);
         }
@@ -415,11 +471,23 @@ pub(crate) fn sync_heaps() {
                 let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
                 out.looked += count;
                 // Only the records that are not the ones last seen
-                // there (`host::Copied::changes`).
+                // there (`host::Copied::changes`). Exact marks avoid walking
+                // every record of a dirty 4 KiB block; any write outside
+                // them still makes `changes_marked` take the full path.
                 changed.clear();
+                let first_mark = marked_slots.partition_point(|&(_, to)| u64::from(to) <= first);
+                let past_mark = first_mark
+                    + marked_slots[first_mark..].partition_point(|&(from, _)| u64::from(from) < first + count);
                 // SAFETY: the parts are ranges of the heap apart from one
                 // another, and only records that lie whole in one are its.
-                unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                unsafe {
+                    copied.changes_marked(
+                        first as u32,
+                        &records[..(count * step) as usize],
+                        &marked_slots[first_mark..past_mark],
+                        &mut changed,
+                    )
+                };
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -493,6 +561,7 @@ pub(crate) fn sync_heaps() {
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
         }
+        heap_synced(at, round);
     }
     drop(heaps);
     let micros = started.elapsed().as_micros() as u64;
@@ -1737,6 +1806,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn exact_marks_cover_only_whole_slots_inside_the_mirrored_heap() {
+        let start = 0x1000u64;
+        let step = 32u64;
+        let count = 8u32;
+        let ranges = vec![
+            (start as usize + 3, start as usize + 70),
+            (start as usize + 96, start as usize + 32 * 10),
+        ];
+        let mut slots = Vec::new();
+        for &(from, to) in &ranges {
+            let first = ((from.max(start as usize) - start as usize) / step as usize) as u32;
+            let last = ((to.min((start + count as u64 * step) as usize).max(start as usize)
+                - start as usize)
+                .div_ceil(step as usize)) as u32;
+            if first < last {
+                slots.push((first.min(count), last.min(count)));
+            }
+        }
+        assert_eq!(slots, [(0, 3), (3, 8)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn exact_marks_and_tracked_pages_are_processed_together_without_duplicates() {
         let start = 0x1000;
         let tracked_and_marked = vec![
@@ -1863,7 +1955,7 @@ mod tests {
                 )
             };
             assert!(!host.made(5));
-            sync_heaps();
+            sync_heaps(0, &[]);
             assert!(host.made(5));
         }
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);

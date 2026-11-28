@@ -4,6 +4,8 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+#[cfg(all(windows, feature = "diagnostics"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -37,6 +39,8 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    gpu_address_exposed: AtomicBool,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -57,6 +61,8 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        gpu_address_exposed: AtomicBool::new(false),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -82,6 +88,47 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+
+/// A queued signal owns a fence reference until the relay publishes it.
+#[cfg(windows)]
+pub(crate) struct PendingSignal {
+    address: usize,
+    value: u64,
+}
+
+#[cfg(windows)]
+impl PendingSignal {
+    pub(crate) fn new(address: usize, value: u64) -> Self {
+        object::add_ref(address as This);
+        Self { address, value }
+    }
+
+    pub(crate) fn publish(self) {
+        set(self.address as This, self.value);
+    }
+
+    pub(crate) fn publish_after_flights(self) {
+        if !crate::host::late_signal(self.address, self.value) {
+            self.publish();
+        }
+    }
+
+    pub(crate) fn reaches(&self, address: usize, value: u64) -> bool {
+        self.address == address && self.value >= value
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PendingSignal {
+    fn drop(&mut self) {
+        release(self.address as This);
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn gpu_address_exposed(address: usize) -> bool {
+    fence(address as This).gpu_address_exposed.load(Ordering::Acquire)
+}
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
@@ -89,13 +136,19 @@ pub(crate) extern "system" fn completed(this: This) -> u64 {
 extern "system" fn completed_called(this: This) -> u64 {
     let value = completed(this);
     #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::polled(this as usize, value);
+    {
+        crate::timeline::polled(this as usize, value);
+        crate::host::publication::fence(this as usize, value, None);
+    }
     value
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    if fence.value.load(Ordering::Acquire) >= value {
+    let observed = fence.value.load(Ordering::Acquire);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::host::publication::fence(this as usize, observed, Some(value));
+    if observed >= value {
         if !event.is_null() {
             set_event(event as usize);
         }
@@ -155,6 +208,8 @@ extern "system" fn creation_flags(this: This) -> u32 {
 }
 /// Where the value lives (GPU addresses are CPU addresses).
 extern "system" fn gpu_address(this: This) -> u64 {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    fence(this).gpu_address_exposed.store(true, Ordering::Release);
     (&raw const fence(this).value) as u64
 }
 
@@ -177,6 +232,17 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn queued_signal_retains_the_fence_until_publication() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let signal = PendingSignal::new(f as usize, 2);
+        assert_eq!(release(f), 1);
+        assert_eq!(completed(f), 1);
+        signal.publish();
+    }
 
     #[cfg(windows)]
     #[test]

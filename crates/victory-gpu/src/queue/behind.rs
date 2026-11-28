@@ -388,9 +388,9 @@ enum Job {
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<crate::fence::PendingSignal>),
     /// A signal of the queue's.
-    Signal(usize, u64),
+    Signal(crate::fence::PendingSignal),
     /// A frame is shown: the texture and the state its lists leave it in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -484,7 +484,7 @@ impl Work for Job {
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                if crate::fence::completed(fence as This) < value && !signals.iter().any(|signal| signal.reaches(fence, value)) {
                     return Err(next);
                 }
             }
@@ -514,7 +514,7 @@ impl Work for Job {
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
-            Job::Signal(fence, value) => signals.push((fence, value)),
+            Job::Signal(signal) => signals.push(signal),
             _ => {}
         }
         *self = Job::Joined(queue, lists, order, parts, signals);
@@ -562,18 +562,17 @@ impl Work for Job {
                 }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
-                for (fence, value) in signals {
-                    if !crate::host::late_signal(fence, value) {
-                        crate::fence::set(fence as This, value);
-                    }
+                for signal in signals {
+                    signal.publish_after_flights();
                 }
             }
-            Job::Signal(fence, value) => {
-                if !crate::host::late_signal(fence, value) {
-                    crate::fence::set(fence as This, value);
-                }
-            }
+            Job::Signal(signal) => signal.publish_after_flights(),
             Job::Present(texture, overlay, shown) => {
+                if stage2_present() && !crate::host::late_free_present() {
+                    crate::host::settle_for_present();
+                    super::release_held(false);
+                    crate::host::settle_for_present();
+                }
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -663,11 +662,19 @@ pub(super) fn leave() {
     LANE.drain();
 }
 
+/// Whether the submission worker may run while the stage-2 Present still
+/// performs its normal publication wait (`VICTORY_BEHIND_STAGE2=1`).
+fn stage2_present() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_BEHIND_STAGE2"))
+}
+
 /// Starts the thread, once: whether there is one.
 fn started() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !crate::host::late_free_present() || !super::cuts() {
+        let free_present = crate::host::late_free_present();
+        if (!free_present && !(stage2_present() && crate::host::late())) || !super::cuts() {
             tracing::warn!("VICTORY_ASYNC_SUBMIT=1 needs the relay and lists cut at their waits: submissions are prepared by the thread that makes them");
             return false;
         }
@@ -806,7 +813,7 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 /// nothing, behind the flights in the air, or now.
 pub(super) fn signal(this: This, fence: This, value: u64) {
     let fence = fence as usize;
-    LANE.push_behind(this as usize, false, Job::Signal(fence, value), || {
+    LANE.push_behind(this as usize, false, Job::Signal(crate::fence::PendingSignal::new(fence, value)), || {
         if !crate::host::late_signal(fence, value) {
             crate::fence::set(fence as This, value);
         }

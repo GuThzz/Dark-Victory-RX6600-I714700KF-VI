@@ -9,6 +9,7 @@
 # -NoFrameGeneration   keep FidelityFX upscaling and disable interpolation
 # -FidelityFxDir       AMD SDK 2.4 signedbin folder if installed elsewhere
 # -WarmShaders  warm up to 128 previously used pipelines before running
+# -SettingsFile apply Ultra Low and FSR Quality to the supplied session settings.xml
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -24,9 +25,11 @@ param(
     [switch]$PrepareOnly,
     [ValidateSet('auto', 'fsr3', 'fsr4')][string]$Upscaler = 'fsr4',
     [string]$FidelityFxDir,
+    [string]$SettingsFile,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
+$performanceProfile = !$Native -and !$Safe -and $ConsoleProfile -eq 'series-s'
 $settings = @{
     VICTORY_DISPLAY_MODE = '1920x1080'
     VICTORY_BORDERLESS = if ($Fullscreen -or $Windowed -or $ConsoleProfile -ne 'series-s') { '0' } else { '1' }
@@ -40,6 +43,7 @@ if ($Windowed -or ($ConsoleProfile -ne 'series-s' -and !$Fullscreen)) {
     $settings.VICTORY_WINDOW_MAX = '1600x900'
 }
 if ($Safe) {
+    $settings.VICTORY_GPU_UPLOAD_CONSTANTS = '0'
     $settings.VICTORY_UNDER_WIDE = '0'
     $settings.VICTORY_LAND_ECHO = '0'
 } else {
@@ -50,13 +54,22 @@ if ($Safe) {
         $settings.VICTORY_PORT_GUARD = '1'
         $settings.VICTORY_PORT_JOURNAL = '1'
         $settings.VICTORY_PORT_CONSTANTS = '1'
-        $settings.VICTORY_WINDOW_KB = '1024'
-        $settings.VICTORY_WINDOW_TAILS = '1'
     }
 }
 if ($Fullscreen) { $settings.VICTORY_FULLSCREEN = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if (-not ($Native -or $Safe) -and $ConsoleProfile -eq 'series-s') {
+if ($performanceProfile) {
+    $settings.VICTORY_LATE_WAIT = '3'
+    $settings.VICTORY_ASYNC_PRESENT_COPY = '1'
+    $settings.VICTORY_INPLACE = '2'
+    $settings.VICTORY_RECORDED_BUFFERS = '1'
+    $settings.VICTORY_UAV_WRITE_PROOF = '1'
+    $settings.VICTORY_CARD_BUFFERS_MB = '768'
+    $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'
+    $settings.VICTORY_CARD_SMALL_MB = '256'
+    $settings.VICTORY_UNDER_WIDE = '0'
+    $settings.VICTORY_LAND_ECHO = '0'
+    $settings.VICTORY_LAND_THREADS = '6'
     if (-not $FidelityFxDir) { $FidelityFxDir = $env:VICTORY_FFX_DIR }
     if (-not $FidelityFxDir -and $env:LOCALAPPDATA) {
         $FidelityFxDir = Join-Path $env:LOCALAPPDATA 'victory\fidelityfx-sdk-2.4.0\FidelityFX-SDK-2.4.0\Kits\FidelityFX\signedbin'
@@ -82,12 +95,6 @@ if (-not ($Native -or $Safe) -and $ConsoleProfile -eq 'series-s') {
         $settings.VICTORY_FFX_UPSCALER = $Upscaler
         $settings.VICTORY_FRAMEGEN = if ($frameGeneration) { '1' } else { '0' }
         if ($WarmShaders -and $Upscaler -eq 'fsr4') { $settings.VICTORY_FFX_WARM = '1' }
-        $settings.VICTORY_CARD_BUFFERS_MB = '768'
-        $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'
-        $settings.VICTORY_CARD_SMALL_MB = '256'
-        $settings.VICTORY_UNDER_WIDE = '0'
-        $settings.VICTORY_LAND_ECHO = '0'
-        $settings.VICTORY_LAND_THREADS = '8'
     } else {
         Write-Warning 'AMD-signed FidelityFX SDK 2.4 DLLs were not found. Starting with the original presentation path.'
     }
@@ -95,17 +102,23 @@ if (-not ($Native -or $Safe) -and $ConsoleProfile -eq 'series-s') {
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
-if ($settings.VICTORY_FFX_DIR) {
-    $validatedBuild = Join-Path $PSScriptRoot "..\target\ffx-perf-validated\$Build\victory.exe"
-    $sdkBuild = Join-Path $PSScriptRoot "..\target\fidelityfx\$Build\victory.exe"
-    if (Test-Path -LiteralPath $validatedBuild -PathType Leaf) {
-        $victory = $validatedBuild
-    } elseif (!(Test-Path -LiteralPath $victory -PathType Leaf) -and (Test-Path -LiteralPath $sdkBuild -PathType Leaf)) {
-        $victory = $sdkBuild
+if ($performanceProfile) {
+    $recordedBuild = Join-Path $PSScriptRoot "..\target\recorded-buffers-validated\$Build\victory.exe"
+    if (Test-Path -LiteralPath $recordedBuild -PathType Leaf) {
+        $victory = $recordedBuild
+    } elseif ($settings.VICTORY_FFX_DIR -and !(Test-Path -LiteralPath $victory -PathType Leaf)) {
+        foreach ($profile in 'gpu-upload-engine', 'ffx-perf-validated', 'fidelityfx') {
+            $fallback = Join-Path $PSScriptRoot "..\target\$profile\$Build\victory.exe"
+            if (Test-Path -LiteralPath $fallback -PathType Leaf) {
+                $victory = $fallback
+                break
+            }
+        }
     }
 }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
+if ($SettingsFile) { $SettingsFile = (Resolve-Path -LiteralPath $SettingsFile -ErrorAction Stop).Path }
 if ($PrepareOnly) {
     [pscustomobject]@{
         executable = (Resolve-Path -LiteralPath $victory).Path
@@ -117,10 +130,19 @@ if ($PrepareOnly) {
         window_max = $settings.VICTORY_WINDOW_MAX
         memory_window_kib = $settings.VICTORY_WINDOW_KB
         compact_tails = $settings.VICTORY_WINDOW_TAILS -eq '1'
+        late_wait = $settings.VICTORY_LATE_WAIT
+        in_place = $settings.VICTORY_INPLACE
+        recorded_buffers = $settings.VICTORY_RECORDED_BUFFERS -eq '1'
+        settings_file = $SettingsFile
+        ultra_low = [bool]($performanceProfile -and $SettingsFile)
         borderless = $settings.VICTORY_BORDERLESS -eq '1' -and $settings.VICTORY_FULLSCREEN -ne '1'
     } | ConvertTo-Json
     return
 }
+if ($performanceProfile -and $SettingsFile) {
+    & (Join-Path $PSScriptRoot 'set-low-graphics.ps1') -SettingsFile $SettingsFile -ReduceSceneDetail -FsrQuality
+}
+
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
 Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }

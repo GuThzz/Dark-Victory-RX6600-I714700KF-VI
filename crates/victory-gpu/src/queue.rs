@@ -55,7 +55,7 @@ enum Held {
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::PendingSignal),
 }
 
 /// The queues that hold something (their addresses).
@@ -414,11 +414,7 @@ pub(crate) fn release_held(all: bool) {
                     }
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
-                    Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
-                        }
-                    }
+                    Held::Signal(signal) => signal.publish_after_flights(),
                 }
                 moved = true;
             }
@@ -715,7 +711,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::PendingSignal::new(fence as usize, value))) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -905,10 +901,16 @@ extern "system" fn present(
     // and what that frees runs in its own order, before anything is forced.
     #[cfg(windows)]
     if behind::on() {
-        // The present goes into the line of what the queues were given.
-    } else if crate::host::late() && !crate::host::late_free_present() {
+        // The present goes into the line of what the queues were given. In
+        // stage 2 its job performs the normal publication wait before showing.
+    } else if crate::host::late()
+        && (!crate::host::late_free_present() || present_has_held_queues())
+    {
+        let mut drain = crate::timeline::span("Present: settle before releasing held queues");
         crate::host::settle_for_present();
+        drain.next("Present: release held queues");
         release_held(false);
+        drain.next("Present: settle work released from held queues");
         crate::host::settle_for_present();
     } else if crate::host::late() {
         // The present is sent ahead too: what waits for a value a flight
@@ -994,6 +996,15 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK
+}
+
+/// Let the relay overlap frames, but give pending title waits a chance to
+/// complete before Present can force their queues to run.
+#[cfg(windows)]
+fn present_has_held_queues() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRESENT_DRAIN_HELD"))
+        && !lock(&WAITING).is_empty()
 }
 
 /// Diagnostics: the title's present is over.

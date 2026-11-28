@@ -2356,6 +2356,7 @@ pub fn writing(at: usize, len: usize) {
         // The write may go through the kernel or beside a guard, where no
         // fault and no later asking is guaranteed to invalidate a proof.
         state_changed();
+        crate::port_descriptors::mark(at as u64, len);
     }
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
@@ -2582,6 +2583,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         }
     }
     // A placed texture there changed with no descriptor written.
+    crate::port_descriptors::mark(at as u64, len);
     crate::descriptor::host::page_written(at, len);
 }
 

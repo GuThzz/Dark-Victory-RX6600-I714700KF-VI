@@ -284,6 +284,11 @@ struct Views {
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
+    section_ids: BTreeMap<usize, u64>,
+    view_generations: BTreeMap<usize, u64>,
+    /// Contiguous allocations owned by resource::Memory, by address.
+    allocations: BTreeMap<usize, (usize, u64)>,
+    next_identity: u64,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -296,6 +301,10 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
+    section_ids: BTreeMap::new(),
+    view_generations: BTreeMap::new(),
+    allocations: BTreeMap::new(),
+    next_identity: 0,
     whole: Vec::new(),
 });
 
@@ -316,6 +325,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     // had it before (it stays mapped: someone may be writing through it).
     v.whole.retain(|w| w.0 != section);
     v.sections.push((section, bytes, committed));
+    v.next_identity += 1;
+    let id = v.next_identity;
+    v.section_ids.insert(section, id);
 }
 
 /// The runtime lets go of a section, and of its handle: no view the title
@@ -323,6 +335,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        v.section_ids.remove(&section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -340,6 +353,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     {
         let mut v = views_mut();
         v.views.insert(at, (len, section, offset));
+        v.next_identity += 1;
+        let generation = v.next_identity;
+        v.view_generations.insert(at, generation);
         for k in 0..len.div_ceil(K64) {
             let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
             shown.push(at + k * K64);
@@ -365,6 +381,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
     for base in gone {
+        v.view_generations.remove(&base);
         let Some((bytes, section, offset)) = v.views.remove(&base) else {
             continue;
         };
@@ -382,6 +399,90 @@ pub(crate) fn views_gone(at: usize, len: usize) {
             }
         }
     }
+}
+
+/// One contiguous range of tracked backing memory. The backing identity and
+/// offset identify aliased bytes; the generation identifies the view's lifetime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) struct PhysicalRange {
+    pub backing: u64,
+    pub offset: u64,
+    pub mapping: u64,
+}
+
+/// Register a resource allocation whose lifetime is known to the layer.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_allocation(at: usize, bytes: usize) {
+    if !track_allocations() {
+        return;
+    }
+    let mut v = views_mut();
+    v.next_identity += 1;
+    let id = v.next_identity;
+    v.allocations.insert(at, (bytes, id));
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn forget_allocation(at: usize) {
+    if track_allocations() {
+        views_mut().allocations.remove(&at);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn track_allocations() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PUBLICATION_TRACE"))
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn physical_range(at: usize, bytes: usize) -> Option<PhysicalRange> {
+    let v = views();
+    physical_range_in(&v, at, bytes)
+}
+
+fn physical_range_in(v: &Views, at: usize, bytes: usize) -> Option<PhysicalRange> {
+    if bytes == 0 {
+        return None;
+    }
+    let end = at.checked_add(bytes)?;
+    if let Some((&base, &(size, section, offset))) = v.views.range(..=at).next_back()
+        && at - base < size
+    {
+        if end - base > size {
+            return None;
+        }
+        return Some(PhysicalRange {
+            backing: *v.section_ids.get(&section)?,
+            offset: offset.checked_add((at - base) as u64)?,
+            mapping: *v.view_generations.get(&base)?,
+        });
+    }
+    if v.views.range(at..end).next().is_some() {
+        return None;
+    }
+    let (&base, &(size, id)) = v.allocations.range(..=at).next_back()?;
+    (end - base <= size).then_some(PhysicalRange { backing: id, offset: (at - base) as u64, mapping: id })
+}
+
+#[test]
+fn physical_ranges_identify_aliases_without_reusing_the_view_generation() {
+    let v = Views {
+        views: BTreeMap::from([(0x10000, (K64, 8, 0)), (0x20000, (K64, 8, 0))]),
+        section_ids: BTreeMap::from([(8, 1)]),
+        view_generations: BTreeMap::from([(0x10000, 2), (0x20000, 3)]),
+        allocations: BTreeMap::from([(0x30000, (0x80, 4))]),
+        pages: BTreeMap::new(), pages_twice: 0, sections: Vec::new(), whole: Vec::new(),
+        next_identity: 4,
+    };
+    let a = physical_range_in(&v, 0x10020, 8).unwrap();
+    let b = physical_range_in(&v, 0x20020, 8).unwrap();
+    assert_eq!((a.backing, a.offset), (b.backing, b.offset));
+    assert_ne!(a.mapping, b.mapping);
+    assert!(physical_range_in(&v, 0x1ffff, 2).is_none());
+    assert_eq!(physical_range_in(&v, 0x30020, 8), Some(PhysicalRange { backing: 4, offset: 32, mapping: 4 }));
+    assert!(physical_range_in(&v, 0x3007f, 2).is_none());
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other

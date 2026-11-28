@@ -179,19 +179,47 @@ pub fn enabled() -> bool {
 }
 
 pub(crate) fn framegen_enabled() -> bool {
-    crate::switch::on("VICTORY_FRAMEGEN") && !simple_mode() && api().is_some() && crate::framegen::enabled()
+    static LOADED: OnceLock<bool> = OnceLock::new();
+    *LOADED.get_or_init(|| {
+        if !crate::switch::on("VICTORY_FRAMEGEN") {
+            return false;
+        }
+        let Some(dir) = std::env::var_os("VICTORY_FFX_DIR") else {
+            tracing::warn!("ffx: set VICTORY_FFX_DIR to load frame generation");
+            return false;
+        };
+        match crate::framegen::load(std::path::Path::new(&dir)) {
+            Ok(path) => {
+                tracing::info!(%path, "FidelityFX frame generation provider loaded");
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "FidelityFX frame generation provider unavailable");
+                false
+            }
+        }
+    })
 }
 
 static UPSCALE_FLAGS: std::sync::Mutex<Option<std::collections::HashMap<usize, u32>>> = std::sync::Mutex::new(None);
 
-fn upscale_flags(context: *mut *mut c_void) -> u32 {
-    // SAFETY: the title passed the live handle slot for this dispatch.
-    let handle = unsafe { *context } as usize;
-    UPSCALE_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-        .and_then(|flags| flags.get(&handle)).copied().unwrap_or(0)
+fn remember_upscale_flags(handle: *mut c_void, flags: u32) {
+    UPSCALE_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(handle as usize, flags);
 }
-/// `VICTORY_FFX_SIMPLE=1`: no upscaler, the colour input scaled to the
-/// output bilinearly ([`simple`]); `VICTORY_FFX_DIR` is not used then.
+
+fn upscale_flags(handle: *mut c_void) -> Option<u32> {
+    UPSCALE_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        .and_then(|flags| flags.get(&(handle as usize))).copied()
+}
+
+fn forget_upscale_flags(handle: *mut c_void) {
+    if let Some(flags) = UPSCALE_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        flags.remove(&(handle as usize));
+    }
+}
+
+/// VICTORY_FFX_SIMPLE=1 scales colour bilinearly without the AMD upscaler.
+/// The frame generator can still load from VICTORY_FFX_DIR.
 fn simple_mode() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -203,8 +231,18 @@ fn simple_mode() -> bool {
     })
 }
 
-/// The context handed to the title in simple mode: never dereferenced.
+/// Simple contexts are opaque tokens. With frame generation on, each
+/// context has its own depth and motion-vector flags.
 const SIMPLE_CONTEXT: usize = 0x5157_0001;
+
+fn simple_context(flags: Option<u32>) -> *mut c_void {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(SIMPLE_CONTEXT + 1);
+    let Some(flags) = flags else { return SIMPLE_CONTEXT as *mut c_void };
+    let handle = NEXT.fetch_add(1, Ordering::Relaxed) as *mut c_void;
+    remember_upscale_flags(handle, flags);
+    handle
+}
 
 /// AMD's loader, loaded on first use. The upscaler it picks is loaded by
 /// full path first, so the loader finds it without a change to the DLL
@@ -213,12 +251,6 @@ fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
         let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_FFX_DIR")?);
-        if crate::switch::on("VICTORY_FRAMEGEN") {
-            match crate::framegen::load(&dir) {
-                Ok(path) => tracing::info!(%path, "FidelityFX frame generation provider loaded"),
-                Err(error) => tracing::warn!(%error, "FidelityFX frame generation provider unavailable"),
-            }
-        }
         let load = |name: &str| {
             let path: Vec<u16> = dir.join(name).as_os_str().encode_wide_nul();
             // SAFETY: a nul-terminated path.
@@ -304,8 +336,14 @@ pub extern "C" fn ffxCreateContext(
         if context.is_null() {
             return ERROR_PARAMETER;
         }
+        let flags = if framegen_enabled() && !desc.is_null() {
+            // SAFETY: the title passes the same chain as for AMD upscaling.
+            unsafe { upscale_in(desc) }.map(|upscale| upscale.flags)
+        } else {
+            None
+        };
         // SAFETY: the title's out pointer, checked for null.
-        unsafe { *context = SIMPLE_CONTEXT as *mut c_void };
+        unsafe { *context = simple_context(flags) };
         return OK;
     }
     let (Some(api), Some(device)) = (api(), host_device()) else {
@@ -361,10 +399,9 @@ pub extern "C" fn ffxCreateContext(
     }
     // SAFETY: the SDK's call with a chain that outlives it.
     let r = unsafe { (api.create)(context, (&raw mut upscale).cast(), std::ptr::null()) };
-    if r == OK && crate::framegen::enabled() {
+    if r == OK && framegen_enabled() {
         // SAFETY: successful creation filled the checked handle slot.
-        let handle = unsafe { *context } as usize;
-        UPSCALE_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(handle, upscale.flags);
+        remember_upscale_flags(unsafe { *context }, upscale.flags);
     }
     let provider = if r == OK { provider_name(context) } else { String::new() };
     warm::run(api, context, upscale, &provider);
@@ -411,20 +448,17 @@ pub extern "C" fn ffxDestroyContext(
     context: *mut *mut c_void,
     _memory: *const c_void,
 ) -> ReturnCode {
+    if context.is_null() {
+        return if simple_mode() { OK } else { ERROR_PARAMETER };
+    }
+    if crate::framegen::enabled() {
+        // SAFETY: the title passed the live handle slot for destruction.
+        forget_upscale_flags(unsafe { *context });
+    }
     if simple_mode() {
         return OK;
     }
     let Some(api) = api() else { return ERROR };
-    if context.is_null() {
-        return ERROR_PARAMETER;
-    }
-    if crate::framegen::enabled() {
-        // SAFETY: the title passed the live handle slot for destruction.
-        let handle = unsafe { *context } as usize;
-        if let Some(flags) = UPSCALE_FLAGS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            flags.remove(&handle);
-        }
-    }
     warm::take_reset(context);
     // SAFETY: a context this module created.
     unsafe { (api.destroy)(context, std::ptr::null()) }
@@ -598,7 +632,11 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
         None
     };
     let Some(api) = api else {
-        return simple_dispatch(list, title_list, &d, (input, output), destination, packed_output);
+        let result = simple_dispatch(list, title_list, &d, (input, output), destination, packed_output);
+        if result == OK {
+            capture_framegen_inputs(list, context, &d, titles);
+        }
+        return result;
     };
     for (i, r) in d.resources.iter_mut().enumerate() {
         if i == OUTPUT && let Some(packed) = packed_output {
@@ -655,20 +693,7 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "end FidelityFX upscale dispatch".into());
     if r == OK {
-        if crate::framegen::enabled()
-            && let (Some(depth), Some(motion)) = (crate::resource::host_copy(titles[0]), crate::resource::host_copy(titles[1]))
-        {
-            list.framegen_input(crate::framegen::Inputs {
-                depth,
-                motion,
-                frame: crate::framegen::FrameInputs {
-                    render: d.render_size, jitter: d.jitter, motion_scale: d.motion_vector_scale,
-                    frame_time_ms: d.frame_time_delta, reset: d.reset, camera: d.camera,
-                    flags: upscale_flags(context),
-                    depth_desc: d.resources[1].description, motion_desc: d.resources[2].description,
-                },
-            });
-        }
+        capture_framegen_inputs(list, context, &d, titles);
         if let Some(packed) = packed_output {
             packed.copy_to(list, output, destination);
             static FIRST_PACK: std::sync::Once = std::sync::Once::new();
@@ -692,6 +717,39 @@ pub extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *const Header) ->
         tracing::info!(render = ?d.render_size, upscale = ?d.upscale_size, result = r, ?input, ?output, format, cpu_us, warmed, packed = packed_output.is_some(), "ffx: first upscale recorded on the host GPU");
     });
     r
+}
+
+/// Depth and motion are inputs produced by the title. Either colour
+/// path can supply them after it records a valid output for this list.
+fn capture_framegen_inputs(
+    list: &crate::host::HostList,
+    context: *mut *mut c_void,
+    d: &DispatchUpscale,
+    [depth, motion]: [This; 2],
+) {
+    if !crate::framegen::enabled() {
+        return;
+    }
+    // SAFETY: dispatch checked the title's handle slot.
+    let Some(flags) = upscale_flags(unsafe { *context }) else { return };
+    let (Some(depth), Some(motion)) = (crate::resource::host_copy(depth), crate::resource::host_copy(motion)) else {
+        return;
+    };
+    list.framegen_input(crate::framegen::Inputs {
+        depth,
+        motion,
+        frame: crate::framegen::FrameInputs {
+            render: d.render_size,
+            jitter: d.jitter,
+            motion_scale: d.motion_vector_scale,
+            frame_time_ms: d.frame_time_delta,
+            reset: d.reset,
+            camera: d.camera,
+            flags,
+            depth_desc: d.resources[1].description,
+            motion_desc: d.resources[2].description,
+        },
+    });
 }
 
 /// [`ffxDispatch`] in simple mode: the colour input's render rectangle
@@ -751,6 +809,20 @@ fn missing_texture(slot: usize, title: This) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simple_contexts_keep_framegen_flags_independently() {
+        let a = simple_context(Some(1));
+        let b = simple_context(Some(4));
+        assert_ne!(a, b);
+        assert_eq!(upscale_flags(a), Some(1));
+        assert_eq!(upscale_flags(b), Some(4));
+        assert_eq!(upscale_flags(simple_context(None)), None);
+        forget_upscale_flags(a);
+        assert_eq!(upscale_flags(a), None);
+        assert_eq!(upscale_flags(b), Some(4));
+        forget_upscale_flags(b);
+    }
 
     #[test]
     fn create_takes_the_upscale_description_only_beside_the_console_backend() {

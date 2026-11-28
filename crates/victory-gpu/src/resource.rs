@@ -1010,6 +1010,8 @@ impl Memory {
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::inplace::note_allocation(ptr.as_ptr() as usize, layout.size());
         Ok(Memory {
             ptr,
             layout,
@@ -1041,6 +1043,8 @@ impl Memory {
         if info.size >= 32 << 20 {
             tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::inplace::note_allocation(ptr.as_ptr() as usize, layout.size());
         Ok(Memory {
             ptr,
             layout,
@@ -1051,6 +1055,8 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::inplace::forget_allocation(self.ptr.as_ptr() as usize);
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
@@ -3253,8 +3259,16 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
     if !out.is_null() {
+        let resource = resource(this);
+        let data = resource.data();
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if crate::host::publication::active()
+            && let Some(info) = footprint(&resource.desc)
+        {
+            crate::host::publication::memory("resource Map exposes a CPU alias", data as usize, info.size as usize, None);
+        }
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(data) };
     }
     S_OK
 }

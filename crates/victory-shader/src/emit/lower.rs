@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::UserData;
+use super::{BufferBinding, UserData};
 use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
@@ -55,6 +55,7 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    pub buffer_writes: Option<Vec<BufferBinding>>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -293,6 +294,7 @@ struct Lower<'a> {
     /// In the instruction being lowered: the host copy its root view's bytes
     /// are in ([`Lower::root_memory`]).
     root_copy: Option<V>,
+    buffer_writes: Option<Vec<BufferBinding>>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
     mask_phis: HashMap<Value, V>,
@@ -1634,6 +1636,7 @@ impl<'a> Lower<'a> {
             stale: HashSet::new(),
             coherent: HashSet::new(),
             root_copy: None,
+            buffer_writes: Some(Vec::new()),
             page_there: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
@@ -2433,8 +2436,16 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_srvs: Vec<_> = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        // Raw title addresses may alias any of the shader's bound views.
+        if root_srvs.contains(&super::shader::SLOT_MEMORY) {
+            self.buffer_writes = None;
+        }
+        if let Some(writes) = &mut self.buffer_writes {
+            writes.sort_unstable();
+            writes.dedup();
+        }
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         Ok(Lowered {
@@ -2443,6 +2454,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            buffer_writes: self.buffer_writes,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -2972,6 +2984,50 @@ impl<'a> Lower<'a> {
         };
         let a = self.scalar.get(load).filter(|a| a.dynamic.is_none())?;
         Some((a.param, a.offset + 4 * u32::from(*first)))
+    }
+
+    fn buffer_destination(&self, src: &Source) -> Option<BufferBinding> {
+        if let Source::Built { address, .. } = src {
+            let root = self.x.native.layout.get(address.param)?;
+            return (root.root == RootType::Descriptor).then_some(BufferBinding::Root(root.slot));
+        }
+        let Source::Loaded { load, first } = src else {
+            return None;
+        };
+        if self.x.res.waterfall.loads.contains(load) {
+            return None;
+        }
+        let address = self.scalar.get(load)?;
+        let root = self.x.native.layout.get(address.param)?;
+        let byte = address.offset.wrapping_add(4 * u32::from(*first));
+        let dword = byte / 4;
+        if root.root != RootType::Table || address.dynamic.is_some() || !byte.is_multiple_of(32) {
+            return None;
+        }
+        // The host must prepare the writer itself. A used-resource range
+        // that only names the start of an array does not do that for each
+        // element, even when this instruction's index is fixed.
+        self.x.native.used.iter().any(|used| {
+            used.root == RootType::Table && used.kind == ResourceType::Uav
+                && used.slot == root.slot && used.table_offset_dwords == dword
+        }).then_some(BufferBinding::Table { slot: root.slot, dword })
+    }
+
+    fn record_buffer_write(&mut self, src: &Source) {
+        let Some(mut writes) = self.buffer_writes.take() else {
+            return;
+        };
+        let sources = src.leaves();
+        if sources.is_empty() {
+            return;
+        }
+        for source in sources {
+            let Some(binding) = self.buffer_destination(source) else {
+                return;
+            };
+            writes.push(binding);
+        }
+        self.buffer_writes = Some(writes);
     }
 
     /// See [`Lower::coherent`].
@@ -11662,6 +11718,9 @@ impl<'a> Lower<'a> {
             .get(&(site, false))
             .copied()
             .ok_or("an untracked buffer")?;
+        if store || atomic.is_some() {
+            self.record_buffer_write(src);
+        }
         let used = self.used_kind(src);
         let (base, extra) = self.built_offset(src)?;
         if base != 0 {
@@ -12990,6 +13049,47 @@ mod tests {
         used: Vec<UsedResource>,
     ) -> Result<Lowered, crate::ShaderError> {
         lower_wave(words, layout, used, false)
+    }
+
+    #[test]
+    fn only_the_stored_or_atomic_uav_is_a_buffer_write() {
+        use super::BufferBinding;
+
+        let mut words = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF408_0302, 0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 32
+            0xE030_0000, 0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0
+            0xE070_0000, 0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0
+            S_ENDPGM,
+        ];
+        let layout = vec![
+            RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) },
+            root(RootType::Table, 4, 1),
+        ];
+        let uav = UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let writer = UsedResource { table_offset_dwords: 8, lower_bound: 1, ..uav };
+        let proof = Some(vec![BufferBinding::Table { slot: 1, dword: 8 }]);
+        let lowered = lower_with(&words, layout.clone(), vec![uav, writer]).unwrap();
+        assert_eq!(lowered.buffer_writes, proof);
+
+        // A fixed index still needs conservative handling if the binder
+        // is only told about the first element.
+        let lowered = lower_with(&words, layout.clone(), vec![uav]).unwrap();
+        assert_eq!(lowered.buffer_writes, None);
+
+        words[7] = 0xE0C8_0000; // buffer_atomic_add
+        let lowered = lower_with(&words, layout, vec![uav, writer]).unwrap();
+        assert_eq!(lowered.buffer_writes, proof);
     }
 
     /// [`lower_with`] in wave64 if `wave64`.

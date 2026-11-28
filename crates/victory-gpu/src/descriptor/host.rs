@@ -4474,6 +4474,7 @@ impl Copied<'_> {
     ///
     /// # Safety
     /// No other call beside this one has any of these slots.
+    #[allow(dead_code)] // Kept as the reference path for differential tests.
     pub(crate) unsafe fn changes(&self, first: u32, records: &[u8], out: &mut Vec<u32>) {
         let at = first as usize * self.step;
         let end = (at + records.len()).min(self.len);
@@ -4483,6 +4484,31 @@ impl Copied<'_> {
         // SAFETY: within the records held; the caller's slots alone.
         let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(at), end - at) };
         changed_records(last, &records[..end - at], self.step, first, out);
+    }
+
+    /// The slots of `records` that differ, using exact slot marks to avoid
+    /// walking every unchanged record in a dirty page. Bytes outside the marks
+    /// are still compared: an unmarked write makes the whole range take the
+    /// ordinary path, so the marks can never hide a change.
+    ///
+    /// # Safety
+    /// No other call beside this one has any of these slots.
+    pub(crate) unsafe fn changes_marked(
+        &self,
+        first: u32,
+        records: &[u8],
+        marked: &[(u32, u32)],
+        out: &mut Vec<u32>,
+    ) {
+        let at = first as usize * self.step;
+        let end = (at + records.len()).min(self.len);
+        if at >= end {
+            return;
+        }
+        // SAFETY: within the records held; the caller's slots alone.
+        let last = unsafe { std::slice::from_raw_parts_mut(self.at.add(at), end - at) };
+        let records = &records[..end - at];
+        changed_records_marked(last, records, self.step, first, marked, out);
     }
 }
 
@@ -4497,6 +4523,54 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
         16 => changed_records_sized::<16>(last, records, step, first, out),
         32 => changed_records_sized::<32>(last, records, step, first, out),
         _ => changed_records_sized::<0>(last, records, step, first, out),
+    }
+}
+
+/// Compare only exactly marked slots when every byte outside them is known
+/// unchanged. An unmarked difference falls back to the ordinary record walk.
+fn changed_records_marked(
+    last: &mut [u8],
+    records: &[u8],
+    step: usize,
+    first: u32,
+    marked: &[(u32, u32)],
+    out: &mut Vec<u32>,
+) {
+    let count = records.len() / step;
+    if marked.is_empty() {
+        changed_records(last, records, step, first, out);
+        return;
+    }
+    let mut covered = 0usize;
+    for &(from, to) in marked {
+        let from = (from as usize).saturating_sub(first as usize).min(count);
+        let to = (to as usize).saturating_sub(first as usize).min(count);
+        if from < covered || from >= to {
+            continue;
+        }
+        if covered < from
+            && last[covered * step..from * step] != records[covered * step..from * step]
+        {
+            changed_records(last, records, step, first, out);
+            return;
+        }
+        covered = to;
+    }
+    if covered < count && last[covered * step..] != records[covered * step..] {
+        changed_records(last, records, step, first, out);
+        return;
+    }
+    for &(from, to) in marked {
+        let from = (from as usize).saturating_sub(first as usize).min(count);
+        let to = (to as usize).saturating_sub(first as usize).min(count);
+        for slot in from..to {
+            let old = &mut last[slot * step..(slot + 1) * step];
+            let new = &records[slot * step..(slot + 1) * step];
+            if old != new {
+                old.copy_from_slice(new);
+                out.push(first + slot as u32);
+            }
+        }
     }
 }
 
@@ -4525,7 +4599,42 @@ fn changed_records_sized<const RECORD: usize>(
 
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_records, changed_records_marked};
+
+    #[test]
+    fn marked_comparison_matches_the_full_scan_even_with_unmarked_writes() {
+        for step in [16usize, 32, 24] {
+            let count = 137usize;
+            let last: Vec<u8> = (0..step * count).map(|i| (i * 17 + 3) as u8).collect();
+            let original = last.clone();
+            for mask in [0u64, 1, 0b10101, u64::MAX] {
+                let mut now = original.clone();
+                let mut marked = Vec::new();
+                for slot in 0..count {
+                    let changed = mask & (1u64 << (slot % 64)) != 0;
+                    if changed || slot % 11 == 0 {
+                        now[slot * step + (slot * 7) % step] ^= 0x5a;
+                    }
+                    if changed {
+                        marked.push((1000 + slot as u32, 1001 + slot as u32));
+                    }
+                }
+                // A write outside every mark must force the full path.
+                if mask != u64::MAX {
+                    now[3 * step] ^= 0x33;
+                }
+                let mut expected = Vec::new();
+                let mut seen = original.clone();
+                changed_records(&mut seen, &now, step, 1000, &mut expected);
+
+                let mut marked_got = Vec::new();
+                let mut marked_seen = original.clone();
+                changed_records_marked(&mut marked_seen, &now, step, 1000, &marked, &mut marked_got);
+                assert_eq!(marked_got, expected);
+                assert_eq!(marked_seen, seen);
+            }
+        }
+    }
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {

@@ -1,5 +1,9 @@
 # Apply the Low Full HD profile to a session copy of settings.xml.
-param([Parameter(Mandatory)][string]$SettingsFile)
+param(
+    [Parameter(Mandatory)][string]$SettingsFile,
+    [switch]$ReduceSceneDetail,
+    [switch]$FsrQuality
+)
 
 $ErrorActionPreference = 'Stop'
 $SettingsFile = (Resolve-Path -LiteralPath $SettingsFile).Path
@@ -17,10 +21,17 @@ $lowSettings = @{
     'advancedGraphics/rtDynamicShadows' = 'false'
     'advancedGraphics/shadowParticleShadows' = 'false'
     'advancedGraphics/sharpenEnabled' = 'false'
+    'advancedGraphics/fsrSharpen' = '0.000000'
     'advancedGraphics/ssroSampleCount' = '1'
     'advancedGraphics/waterReflectionResX' = '256'
     'advancedGraphics/waterReflectionResY' = '128'
     'advancedGraphics/waterReflectionSSR' = 'false'
+}
+if ($FsrQuality) { $lowSettings['graphics/fsrQuality'] = '0' }
+if ($ReduceSceneDetail) {
+    $lowSettings['advancedGraphics/grassLod'] = '0.600000'
+    $lowSettings['advancedGraphics/lodScale'] = '0.850000'
+    $lowSettings['advancedGraphics/manualMipBias'] = '-0.500000'
 }
 foreach ($setting in $lowSettings.GetEnumerator()) {
     $element = $document.DocumentElement.SelectSingleNode($setting.Key)

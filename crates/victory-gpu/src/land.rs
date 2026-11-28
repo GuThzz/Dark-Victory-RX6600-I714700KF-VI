@@ -547,19 +547,31 @@ impl Notes {
             return;
         }
         let noting = std::time::Instant::now();
-        let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+        let (now, mut blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
+            if !blocks.is_sorted() {
+                blocks.sort_unstable();
+            }
+            blocks.dedup_by(|next, last| next.0 == last.0);
+            if self.landed.windows(2).any(|pair| pair[0].0 > pair[1].0) {
+                self.landed.sort_by_key(|l| l.0);
+            }
+            let mut at = 0;
             for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
+                while self.landed.get(at).is_some_and(|l| l.0 < block) {
+                    at += 1;
+                }
+                let first = at;
+                while self.landed.get(at).is_some_and(|l| l.0 == block) {
+                    at += 1;
+                }
+                let Some(copy) = common_copy(&self.landed[first..at]) else {
                     continue;
                 };
-                if !copy.is_null() && through.all(|other| other == copy) {
-                    // SAFETY: the job holds its copies until this is done.
-                    let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
-                }
+                // SAFETY: the job holds its copies until this is done.
+                let copy = unsafe { &*copy };
+                TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
             }
         }
         self.pages.clear();
@@ -567,6 +579,13 @@ impl Notes {
         self.landed.clear();
         spent(stat::NOTES, noting);
     }
+}
+
+/// The one non-null copy all entries name, if there is one.
+fn common_copy(entries: &[(usize, *const crate::shadow::Shadow)]) -> Option<*const crate::shadow::Shadow> {
+    let mut copies = entries.iter().map(|entry| entry.1);
+    let copy = copies.next()?;
+    (!copy.is_null() && copies.all(|other| other == copy)).then_some(copy)
 }
 
 /// Lands one piece: `parts` (offsets from and to) of the bytes at `now`,
