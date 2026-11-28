@@ -2719,6 +2719,18 @@ impl State {
                 }
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            if crate::texback::trace() {
+                tracing::info!(
+                    resource = resource as usize,
+                    index,
+                    first,
+                    backing_valid = crate::texback::valid(resource as usize),
+                    submission = crate::host::submissions().0,
+                    frame,
+                    "texture publication: slot, first mip, backing still the one detiled, upload submission"
+                );
+            }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
             }

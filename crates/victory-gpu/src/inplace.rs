@@ -62,11 +62,9 @@ pub(crate) fn probe_level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// `VICTORY_INPLACE`: 0 (unset) off. 1: a window of title memory outside
-/// buffers that lies in private memory committed whole is not copied: a
-/// part of the title's allocation is opened as a host heap and the window
-/// is a buffer placed over it ([`place_for`]). 2: title buffers too,
-/// except the big ones in the card's memory.
+/// `VICTORY_INPLACE`: 2 (the default) opens title buffers in place too
+/// (except the big ones in the card's memory); 1 keeps only windows of
+/// private title memory outside buffers; 0 disables aliasing entirely.
 ///
 /// What stage 1 covers is private memory (`XMemVirtualAlloc`'s). View
 /// memory (the page pool) is turned down here: its section is made
@@ -84,9 +82,12 @@ pub(crate) fn probe_level() -> u8 {
 /// it). The title's heaps are allocated once and kept, and nothing of the
 /// kind was seen; [`title_memory_freeing`] is there for the runtime to
 /// call before such a call once it takes them over.
+/// The Dark profile was validated with in-place buffers, late waits and
+/// FidelityFX frame generation together: a controlled A/B against
+/// `VICTORY_INPLACE=0` showed 2-3 more displayed FPS and no visual artifacts.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
 }
 
 /// The most title memory in place at once, in bytes

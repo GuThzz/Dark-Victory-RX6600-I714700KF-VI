@@ -104,6 +104,30 @@ pub(crate) fn remapped(at: usize, len: usize) {
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
 
+/// Whether every outstanding ticket of `owner` still matches its allocation
+/// (no remap, replace or release touched it): the backing is still the one a
+/// texture was read from. `true` when nothing of the owner is tracked.
+pub(crate) fn valid(owner: usize) -> bool {
+    if !TRACKING.load(Ordering::Relaxed) {
+        return true;
+    }
+    TICKETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|weak| weak.upgrade())
+        .filter(|ticket| ticket.owner == owner)
+        .all(|ticket| ticket.valid.load(Ordering::Acquire))
+}
+
+/// `VICTORY_PUBLISH_TRACE=1`: log each texture publication with its backing
+/// validity, first mip and upload submission, to tell an early publish (the
+/// backing recycled under the texture) from a good one.
+pub(crate) fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PUBLISH_TRACE"))
+}
+
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,

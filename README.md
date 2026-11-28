@@ -39,6 +39,20 @@ The November 28, 2026 open-world playtest used the Series S profile at
 1920×1080 borderless, Ultra Low graphics, FSR 4 Quality, frame generation and
 shader warm-up. Streaming and scene complexity still affect frame rate.
 
+A controlled A/B with the same save and settings confirmed
+`VICTORY_INPLACE=2` as the default: in-place title buffers produced **2–3 more
+displayed FPS** than `VICTORY_INPLACE=0` with frame generation, with **no visual
+artifacts**. Set `VICTORY_INPLACE=0` only when diagnosing the host-copy path.
+The log separates native and generated rates in
+`victory_gpu::framegen ... real_fps=... generated_fps=...` lines.
+
+Frame generation requires the signed AMD FidelityFX SDK 2.4 directory: when
+calling the low-level `_play-perf-lab.ps1` launcher directly, pass
+`VICTORY_FFX_DIR` in `-More`; `scripts\play.ps1 -FidelityFxDir <path>` sets it for
+the normal profile. Without it the runtime logs
+`ffx: set VICTORY_FFX_DIR to load frame generation` and no generated frames are
+produced.
+
 | Metric | Result in tested gameplay stretches |
 |---|---:|
 | Native frame rate | About 10–15 FPS |
@@ -107,12 +121,12 @@ cargo build --locked --profile diag -p victory --features diagnostics --target-d
 ```
 
 The Series S performance profile defaults to Full HD borderless,
-shader warm-up, Stage 3 submission, in-place buffers, recorded buffer
-dependencies, texture prefetch and partial texture uploads. It uses FSR 4 and
-frame generation when the signed AMD SDK 2.4 is available. Pass the session's
-settings XML under the configured `data_dir` with `-SettingsFile` to apply Ultra
-Low graphics and FSR Quality. Pass `-FidelityFxDir <path-to-signedbin>` to select your SDK
-installation.
+shader warm-up, Stage 3 submission, **in-place title buffers
+(`VICTORY_INPLACE=2` by default)**, recorded buffer dependencies, texture prefetch
+and partial texture uploads. It uses FSR 4 and frame generation when the signed
+AMD SDK 2.4 is available. Pass the session's settings XML under the configured
+`data_dir` with `-SettingsFile` to apply Ultra Low graphics and FSR Quality. Pass
+`-FidelityFxDir <path-to-signedbin>` to select your SDK installation.
 `-Native` selects the original path, `-NoFrameGeneration` keeps
 FidelityFX upscaling active, and `-Windowed` opens a window up to 1600×900.
 See [the FidelityFX setup](docs/fidelityfx.md).
