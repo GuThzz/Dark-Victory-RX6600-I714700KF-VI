@@ -12,21 +12,23 @@ $log = Join-Path $Run 'console.log'
 $culture = [Globalization.CultureInfo]::InvariantCulture
 $ansi = [regex]::new('\x1b\[[0-?]*[ -/]*[@-~]')
 $record = [regex]::new('^\s*(?<time>\d{4}-\d\d-\d\dT\S+Z)\s+')
-$sample = [regex]::new('\b(?<kind>resource accounting|pipeline completeness) sample\b')
+$sample = [regex]::new('\b(?:(?<resource>resource\s+accounting)|pipeline\s+completeness)\s+sample\b')
 $field = [regex]::new('(?:^|\s)(?<name>[a-z][a-z\d_]+)=(?<value>\d+|true|false)(?=\s|$)')
 $memory = [Collections.Generic.List[object]]::new()
 $pipeline = [Collections.Generic.List[object]]::new()
 
-function Add-Sample($kind, $time, $body) {
-    if (!$kind -or $time -lt $FromUtc -or $time -ge $UntilUtc) { return }
+function Add-Sample($time, $body) {
+    if ($null -eq $time -or $time -lt $FromUtc -or $time -ge $UntilUtc) { return }
+    $marker = $sample.Match($body)
+    if (!$marker.Success) { return }
     $row = [ordered]@{ utc = $time.ToString('o', $culture) }
-    foreach ($match in $field.Matches($body)) {
+    foreach ($match in $field.Matches($body, $marker.Index + $marker.Length)) {
         $name = $match.Groups['name'].Value
         $value = $match.Groups['value'].Value
         $row[$name] = if ($value -in @('true', 'false')) { [bool]::Parse($value) } else { [long]$value }
     }
     if (!$row.Contains('frame')) { return }
-    if ($kind -eq 'resource accounting') {
+    if ($marker.Groups['resource'].Success) {
         $memory.Add([pscustomobject]$row)
     } else {
         $pipeline.Add([pscustomobject]$row)
@@ -35,22 +37,20 @@ function Add-Sample($kind, $time, $body) {
 
 $reader = [IO.StreamReader]::new([IO.File]::Open($log, 'Open', 'Read', 'ReadWrite'))
 $body = [Text.StringBuilder]::new()
-$currentKind = $null
 $currentTime = $null
 try {
     while ($null -ne ($line = $reader.ReadLine())) {
         $line = $ansi.Replace($line, '')
         $heading = $record.Match($line)
         if ($heading.Success) {
-            Add-Sample $currentKind $currentTime ($body.ToString())
+            Add-Sample $currentTime ($body.ToString())
             [void]$body.Clear()
-            $next = $sample.Match($line)
-            $currentKind = if ($next.Success) { $next.Groups['kind'].Value }
-            if ($currentKind) {
+            $currentTime = $null
+            if ($line -match 'victory_gpu::(?:resource_usage|pipeline_completeness)\b' -or $sample.IsMatch($line)) {
                 $currentTime = [DateTimeOffset]::Parse($heading.Groups['time'].Value, $culture)
-                [void]$body.Append($line.Substring($next.Index + $next.Length))
+                [void]$body.Append($line)
             }
-        } elseif ($currentKind) {
+        } elseif ($null -ne $currentTime) {
             [void]$body.Append(' ').Append($line)
         }
     }
@@ -59,7 +59,7 @@ try {
 }
 # A completed capture may end at a sample. A live capture can end mid-record.
 if (Test-Path -LiteralPath (Join-Path $Run 'outcome.txt')) {
-    Add-Sample $currentKind $currentTime ($body.ToString())
+    Add-Sample $currentTime ($body.ToString())
 }
 if ($memory.Count -eq 0 -and $pipeline.Count -eq 0) { throw 'No resource or pipeline samples in this window.' }
 
@@ -94,4 +94,6 @@ if ($OutputDirectory) {
     OldestPendingTextureUs = (Measure-Field $memory 'ahead_oldest_pending_us')
     PeakRetiredDescriptorReferences = (Measure-Field $memory 'retired_descriptor_references')
     PeakUniqueRetiredDescriptorResources = (Measure-Field $memory 'retired_unique_descriptor_resources')
+    RetiredDescriptorDuplicatesCoalesced = (Measure-Field $memory 'retired_descriptor_duplicates_coalesced')
+    IndexedCoverageRegressions = (Measure-Field $memory 'indexed_coverage_regressed')
 }
