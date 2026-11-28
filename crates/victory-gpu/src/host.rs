@@ -9823,7 +9823,6 @@ struct Meter {
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
-    #[cfg(feature = "diagnostics")]
     last_present: Option<std::time::Instant>,
     #[cfg(feature = "diagnostics")]
     intervals: Vec<std::time::Duration>,
@@ -9841,7 +9840,6 @@ impl Meter {
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
-            #[cfg(feature = "diagnostics")]
             last_present: None,
             #[cfg(feature = "diagnostics")]
             intervals: Vec::new(),
@@ -9864,14 +9862,15 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            let now = std::time::Instant::now();
-            if let Some(last) = self.last_present.replace(now) {
-                self.intervals.push(now.duration_since(last));
-            }
-            self.copy_stats_frames += 1;
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_present.replace(now) {
+            let interval = now.duration_since(last);
+            crate::memory_budget::observe_native_frame(interval.as_micros() as u64);
+            #[cfg(feature = "diagnostics")]
+            self.intervals.push(interval);
         }
+        #[cfg(feature = "diagnostics")]
+        { self.copy_stats_frames += 1; }
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;

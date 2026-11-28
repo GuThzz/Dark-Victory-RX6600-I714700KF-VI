@@ -905,6 +905,7 @@ fn log_memory() {
     let [card_buffers, card_compare] = crate::shadow::card_storage();
     let [pool_textures_mib, pool_staging_mib] = crate::pool::memory();
     let (submitted, finished, relay_items, retired_objects, oldest_retired_submissions) = crate::host::memory_owners();
+    let [ahead_bytes, ahead_completed, ahead_max_age_us, ahead_failed] = crate::texture::ahead::counters();
     tracing::info!(
         target: "victory_gpu::resource_usage",
         frame = crate::frame::current(), native_fg = crate::framegen::enabled(),
@@ -927,6 +928,7 @@ fn log_memory() {
         scratch_spare_bytes = alive[4], list_upload_bytes = alive[7],
         shader_container_bytes = kept[1], shader_translation_bytes = kept[3], pipeline_library_mapped_bytes = kept[4],
         submitted, finished, relay_items, retired_objects, oldest_retired_submissions,
+        ahead_bytes, ahead_completed, ahead_max_age_us, ahead_failed,
         "resource accounting sample"
     );
     if snapshots[0] != 0 {

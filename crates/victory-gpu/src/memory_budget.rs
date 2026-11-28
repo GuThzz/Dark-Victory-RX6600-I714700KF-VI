@@ -71,6 +71,27 @@ pub(crate) fn current() -> Budget {
     }
 }
 
+static NATIVE_FRAME_US: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn observe_native_frame(us: u64) {
+    let _ = NATIVE_FRAME_US.fetch_update(Relaxed, Relaxed, |old| {
+        let us = us.min(250_000);
+        Some(if old == 0 { us } else { (old * 7 + us) / 8 })
+    });
+}
+
+pub(crate) fn copy_batch_bytes(maximum: u64) -> u64 {
+    let budget = current();
+    let frame = NATIVE_FRAME_US.load(Relaxed);
+    if !budget.staging_can_grow() {
+        maximum / 4
+    } else if frame > 60_000 {
+        maximum / 2
+    } else {
+        maximum
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
