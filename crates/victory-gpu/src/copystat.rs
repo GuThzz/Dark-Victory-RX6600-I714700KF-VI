@@ -929,6 +929,7 @@ fn log_memory() {
             texture_allocation_bytes = textures[1], title_filled_texture_bytes = kinds[1],
             textures_created = kinds[6], textures_evicted = kinds[2], textures_recreated = kinds[4],
             textures_recreated_within_30s = crate::resource::SOON_RECREATED.load(Relaxed),
+            texture_eviction_pending_bytes = crate::resource::TEX_EVICTION_PENDING.load(Relaxed),
             other_texture_allocation_bytes = textures[1].saturating_sub(kinds[1]),
             staging_piece_bytes = staged[1], texture_heap_bytes = pool_textures_mib << 20,
             staging_heap_bytes = pool_staging_mib << 20, scratch_chunk_bytes = alive[2],

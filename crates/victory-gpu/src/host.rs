@@ -140,31 +140,40 @@ pub(crate) fn system_memory_available() -> Option<[u64; 2]> {
     ok.then_some([m.ullAvailPhys, m.ullAvailPageFile])
 }
 
-/// How long host copies of textures the title fills must have been idle to
-/// be let go, in milliseconds, and how many bytes of them go at most (the
-/// longest idle first): none but those of ten minutes while what is in use
-/// of the card (`used`: without what our own blocks have free, with what is
-/// kept free for others) is under 88 % of its budget, else enough to come
-/// down to 85 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
-/// all that are idle; `=1`: that rule with its two longer times.
-///
-/// (By those times everything idle for 2.5 s went from 75 % of the budget
-/// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
-/// 80 %, of which 13,000 were made and uploaded again.)
-pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+/// Idle time, reclaim target, and whether recurrent textures get a grace
+/// period. Admission reserves headroom for upcoming work. Only actual
+/// pressure can shorten idle times to the emergency threshold.
+pub(crate) fn vram_keep(
+    budget: u64,
+    occupied: u64,
+    reserved: u64,
+    admission_percent: u64,
+    pending: u64,
+    pressured: bool,
+) -> (u64, u64, bool) {
     const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    const SHORT_MS: u64 = 1_500;
+    const COLD_MS: u64 = 15_000;
+    const URGENT_MS: u64 = 1_500;
     if budget == 0 {
-        return (IDLE_MS, u64::MAX);
+        return (COLD_MS, u64::MAX, !pressured);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(88) {
-        (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(85))
+    let demand = occupied.saturating_add(reserved);
+    let urgent = pressured || occupied >= share(95);
+    let trigger = share(if urgent { admission_percent.min(90) } else { admission_percent });
+    if demand < trigger {
+        return (KEPT_MS, u64::MAX, !urgent);
+    }
+    let target = if urgent {
+        share((admission_percent - 2).min(85))
     } else {
-        (SHORT_MS, used - share(85))
+        share(admission_percent - 2)
+    };
+    let deficit = demand.saturating_sub(target).saturating_sub(pending);
+    if urgent {
+        (URGENT_MS, deficit, false)
+    } else {
+        (COLD_MS, deficit.min(share(2)), true)
     }
 }
 
@@ -449,7 +458,7 @@ fn sweep() {
     crate::shadow::let_go_idle(headroom);
     crate::texture::trim_read_scratch(headroom);
     crate::texture::let_go_idle(headroom);
-    crate::resource::let_go_idle(video_memory);
+    crate::resource::let_go_idle(budget);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -12021,12 +12030,14 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 85 %.
-        let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
-        assert_eq!((ms, bytes), (5_000, 5 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
+        assert_eq!(vram_keep(100 * gib, 87 * gib, 0, 90, 0, false), (600_000, u64::MAX, true));
+        // Reservations can demand room but don't make a soft sweep urgent.
+        assert_eq!(vram_keep(100 * gib, 88 * gib, 10 * gib, 90, 0, false), (15_000, 2 * gib, true));
+        // Already scheduled releases cover this request.
+        assert_eq!(vram_keep(100 * gib, 91 * gib, 0, 90, 3 * gib, false), (15_000, 0, true));
+        assert_eq!(vram_keep(100 * gib, 95 * gib, 0, 90, 2 * gib, false), (1_500, 8 * gib, false));
+        assert_eq!(vram_keep(100 * gib, 86 * gib, 5 * gib, 90, 0, true), (1_500, 6 * gib, false));
+        assert_eq!(vram_keep(0, 7, 0, 90, 0, false), (15_000, u64::MAX, true));
     }
 
     #[test]

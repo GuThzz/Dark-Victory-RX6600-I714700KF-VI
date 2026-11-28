@@ -1640,7 +1640,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let eviction = r.host.evicted_at.swap(0, Relaxed);
         if eviction != 0 {
-            if crate::host::coarse_ms().saturating_sub(eviction) < 30_000 {
+            if crate::host::coarse_ms().saturating_sub(eviction) < SHORT_REUSE_MS {
                 let reuses = r.host.short_reuses.load(Relaxed);
                 r.host.short_reuses.store((reuses + 1).min(3), Relaxed);
                 SOON_RECREATED.fetch_add(1, Relaxed);
@@ -2037,21 +2037,43 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
-/// Recent churn earns a longer stay. Eligibility still uses the existing
-/// frame-age and ownership checks. The protection is bounded.
 #[cfg(windows)]
-fn eviction_age(host: &Hosted, baseline: u64) -> u64 {
-    let reuses = host.short_reuses.load(std::sync::atomic::Ordering::Relaxed);
-    baseline.saturating_mul(1 + u64::from(reuses))
+const SHORT_REUSE_MS: u64 = 30_000;
+
+/// Repeatedly recreated copies get the full reuse window under ordinary
+/// pressure. Urgent sweeps retain the weighted age and prefer cold copies.
+#[cfg(windows)]
+fn eviction_age(baseline: u64, reuses: u32, protect_reuse: bool) -> u64 {
+    let weighted = baseline.saturating_mul(1 + u64::from(reuses));
+    if protect_reuse && reuses != 0 { weighted.max(SHORT_REUSE_MS) } else { weighted }
 }
 
 #[cfg(windows)]
 pub(crate) static SOON_RECREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(windows)]
+pub(crate) static TEX_EVICTION_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The sweep schedules these bytes for release. Count them toward the
+/// current reclaim target until the last possible GPU use has passed.
+#[cfg(windows)]
+struct PendingTextureRelease {
+    made: Option<Made>,
+    bytes: u64,
+}
+
+#[cfg(windows)]
+impl Drop for PendingTextureRelease {
+    fn drop(&mut self) {
+        drop(self.made.take());
+        TEX_EVICTION_PENDING.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
-pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
+pub(crate) fn let_go_idle(budget: crate::memory_budget::Budget) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2072,29 +2094,37 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep(budget, used)
-        }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+    let pressured = budget.local_limited || !budget.staging_can_grow();
+    let (idle_ms, most, protect_reuse) = match budget.video {
+        Some([limit, used, ..]) if keep => crate::host::vram_keep(
+            limit,
+            used.saturating_sub(crate::pool::texture_room()),
+            crate::shadow::card_room_kept().saturating_add(targets_room_kept()),
+            room_percent(),
+            TEX_EVICTION_PENDING.load(Relaxed),
+            pressured,
+        ),
+        _ => (crate::host::vram_idle_ms(budget.video), u64::MAX, false),
     };
+    if most == 0 {
+        return;
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut retired = Vec::new();
     let all = textures();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
+    // With a limit, cold copies go first, then the longest idle in each group.
+    let mut by_age = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, eviction_age(&r.host, idle_ms), IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+            let reuses = r.host.short_reuses.load(Relaxed);
+            let age = eviction_age(idle_ms, reuses, protect_reuse);
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, age, IDLE_FRAMES) {
+                by_age.push((reuses != 0, used & 0xffff_ffff, at));
             }
         }
         by_age.sort_unstable();
@@ -2116,7 +2146,7 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, _, at)| at)) {
         if bytes >= most {
             break;
         }
@@ -2129,38 +2159,41 @@ pub(crate) fn let_go_idle(memory: Option<[u64; 4]>) {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        let idle = eviction_age(&r.host, idle_ms);
+        let idle = eviction_age(idle_ms, r.host.short_reuses.load(Relaxed), protect_reuse);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
+            let charge = made.as_ref().filter(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
+            }).map(|(host, _)| {
+                host.bytes.saturating_add(host.tiled.as_ref().map_or(0, crate::tiles::Tiled::given_bytes))
             });
-            if idle {
+            if let Some(charge) = charge.filter(|&charge| charge != 0 || most == u64::MAX) {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
                 r.host.gone.store(true, Relaxed);
                 r.host.evicted_at.store(crate::host::coarse_ms().max(1), Relaxed);
-                made.take()
+                TEX_EVICTION_PENDING.fetch_add(charge, Relaxed);
+                Some(PendingTextureRelease { made: made.take(), bytes: charge })
             } else {
                 None
             }
         };
-        if let Some((host, twin)) = gone {
+        if let Some(release) = gone {
             KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
+            KINDS[3].fetch_add(release.bytes, Relaxed);
             went += 1;
-            bytes += host.bytes;
+            bytes += release.bytes;
             if first.is_none() {
                 first = Some(at);
             }
-            retired.push((host, twin));
+            retired.push(release);
         }
     }
     drop(all);
@@ -3452,6 +3485,15 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn recurring_textures_keep_the_reuse_window_except_under_urgent_pressure() {
+        assert_eq!(eviction_age(15_000, 0, true), 15_000);
+        assert_eq!(eviction_age(15_000, 1, true), SHORT_REUSE_MS);
+        assert_eq!(eviction_age(15_000, 2, true), 45_000);
+        assert_eq!(eviction_age(1_500, 3, false), 6_000);
+    }
     use crate::object::slot;
 
     #[cfg(all(windows, feature = "diagnostics"))]
