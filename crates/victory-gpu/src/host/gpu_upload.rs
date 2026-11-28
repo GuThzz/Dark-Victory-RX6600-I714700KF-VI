@@ -106,6 +106,11 @@ pub(super) fn allocate(host: &Host, size: u64, usage: Usage) -> Option<LocalBuff
     })
 }
 
+#[cfg(feature = "diagnostics")]
+pub(super) fn allocated_bytes() -> u64 {
+    LOCAL.load(Ordering::Relaxed)
+}
+
 pub(super) fn trim(memory: Option<[u64; 4]>, ram: Option<u64>) {
     if LOCAL.load(Ordering::Relaxed) != 0
         && (!fits(memory, CHUNK) || ram.is_some_and(|bytes| bytes < 512 << 20))

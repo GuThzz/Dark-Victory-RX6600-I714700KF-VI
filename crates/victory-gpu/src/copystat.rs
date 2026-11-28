@@ -898,6 +898,35 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    // Logical sizes below describe separate accounting layers. For
+    // example a pooled texture is part of its heap and its owning list
+    // can also be in flight. Process/segment totals are authoritative.
+    let [section_reserved, section_committed, physical_views, unique_mapped, aliased] = crate::inplace::backing_usage();
+    let [card_buffers, card_compare] = crate::shadow::card_storage();
+    let [pool_textures_mib, pool_staging_mib] = crate::pool::memory();
+    let (submitted, finished, relay_items, retired_objects, oldest_retired_submissions) = crate::host::memory_owners();
+    tracing::info!(
+        target: "victory_gpu::resource_usage",
+        frame = crate::frame::current(), native_fg = crate::framegen::enabled(),
+        private_bytes = private, working_set_bytes = working,
+        physical_available_bytes = free, commit_available_bytes = left, process_page_faults = page_faults(),
+        local_budget_bytes = card[0], local_usage_bytes = card[1],
+        nonlocal_budget_bytes = card[2], nonlocal_usage_bytes = card[3],
+        section_reserved_bytes = section_reserved, section_committed_bytes = section_committed,
+        physical_views, unique_mapped_page_bytes = unique_mapped, aliased_page_bytes = aliased,
+        shadow_span_bytes = copies[1], shadow_window_span_bytes = copies[3],
+        before_live_span_bytes = snapshots[1], before_covered_bytes = snapshots[2],
+        before_spare_capacity_bytes = copies[5], card_buffer_bytes = card_buffers, card_compare_bytes = card_compare,
+        gpu_upload_charge_bytes = crate::host::local_upload_bytes(),
+        texture_allocation_bytes = textures[1], title_filled_texture_bytes = kinds[1],
+        other_texture_allocation_bytes = textures[1].saturating_sub(kinds[1]),
+        staging_piece_bytes = staged[1], texture_heap_bytes = pool_textures_mib << 20,
+        staging_heap_bytes = pool_staging_mib << 20, scratch_chunk_bytes = alive[2],
+        scratch_spare_bytes = alive[4], list_upload_bytes = alive[7],
+        shader_container_bytes = kept[1], shader_translation_bytes = kept[3], pipeline_library_mapped_bytes = kept[4],
+        submitted, finished, relay_items, retired_objects, oldest_retired_submissions,
+        "resource accounting sample"
+    );
     if snapshots[0] != 0 {
         tracing::info!(
             "live shader snapshots: {} allocating {:.0} MB whole, {:.0} MB covered by declared ranges; sparse allocation could save {:.0} MB",

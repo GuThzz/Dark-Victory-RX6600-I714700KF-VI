@@ -515,6 +515,24 @@ fn bury(finished: u64) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Pipeline ownership counts, not extra memory charges.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn memory_owners() -> (u64, u64, usize, usize, u64) {
+    let (started, finished) = submissions();
+    let (retired, retired_age) = {
+        let queue = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let age = queue.front().map_or(0, |(at, _)| started.saturating_sub(*at));
+        (queue.len(), age)
+    };
+    let flights = line().line.len();
+    (started, finished, flights, retired, retired_age)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn local_upload_bytes() -> u64 {
+    gpu_upload::allocated_bytes()
+}
+
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
 /// once when the host device is removed ([`log_removal_context`]), with

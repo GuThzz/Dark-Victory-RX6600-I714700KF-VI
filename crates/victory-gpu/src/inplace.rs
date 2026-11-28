@@ -312,6 +312,26 @@ fn views() -> std::sync::RwLockReadGuard<'static, Views> {
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Address-space and backing-store quantities. The view rows refer to
+/// the same sections, so they are never added to section sizes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn backing_usage() -> [u64; 5] {
+    let views = views();
+    let mut pool = [0u64; 2];
+    for &(handle, bytes, committed) in &views.sections {
+        if views.section_ids.contains_key(&handle) {
+            pool[usize::from(committed)] += bytes;
+        }
+    }
+    [
+        pool[0],
+        pool[1],
+        views.views.len() as u64,
+        views.pages.len() as u64 * K64 as u64,
+        views.pages_twice as u64 * K64 as u64,
+    ]
+}
+
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
 }

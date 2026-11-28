@@ -3192,6 +3192,12 @@ pub(crate) fn memory() -> [u64; 6] {
     ]
 }
 
+/// Storage in card-backed shadow buffers and their comparison tables.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn card_storage() -> [u64; 2] {
+    CARD_BYTES.each_ref().map(|bytes| bytes.load(Ordering::Relaxed))
+}
+
 /// Live shader snapshots: count, whole bytes allocated, bytes covered by their
 /// declared ranges, and the bytes a sparse allocation could save. The snapshot
 /// itself is not changed here; this only measures the opportunity while the
