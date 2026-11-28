@@ -74,7 +74,8 @@ pub(super) fn allocate(host: &Host, size: u64, usage: Usage) -> Option<LocalBuff
     if !host.mapped_card_memory() || now < RETRY_AFTER.load(Ordering::Relaxed) {
         return None;
     }
-    if !fits(host.video_memory(), MAX_LOCAL) {
+    let budget = crate::memory_budget::current();
+    if budget.local_limited || !fits(budget.video, MAX_LOCAL) {
         RETRY_AFTER.fetch_max(now + 250, Ordering::Relaxed);
         return None;
     }

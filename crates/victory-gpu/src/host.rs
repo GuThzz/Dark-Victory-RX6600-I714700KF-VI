@@ -127,13 +127,18 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Host memory headroom in bytes, limited by either physical RAM or commit.
 pub(crate) fn ram_headroom() -> Option<u64> {
+    system_memory_available().map(|[physical, commit]| physical.min(commit))
+}
+
+/// Available physical bytes and commit headroom are distinct constraints.
+pub(crate) fn system_memory_available() -> Option<[u64; 2]> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys.min(m.ullAvailPageFile))
+    ok.then_some([m.ullAvailPhys, m.ullAvailPageFile])
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -434,9 +439,10 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    let headroom = ram_headroom();
-    let video_memory = host().and_then(|h| h.video_memory());
-    crate::pool::room(video_memory, headroom, now);
+    let budget = crate::memory_budget::current();
+    let headroom = budget.system_headroom();
+    let video_memory = budget.video;
+    crate::pool::room(budget, now);
     gpu_upload::trim(video_memory, headroom);
     crate::shadow::trim_snapshots(headroom);
     send::trim_spare(headroom);
@@ -444,7 +450,7 @@ fn sweep() {
     crate::shadow::let_go_idle(headroom);
     crate::texture::trim_read_scratch(headroom);
     crate::texture::let_go_idle(headroom);
-    crate::resource::let_go_idle();
+    crate::resource::let_go_idle(video_memory);
 }
 
 /// The number of the newest submission begun, and of the newest of which all

@@ -54,6 +54,8 @@ mod inplace;
 #[cfg(windows)]
 mod land;
 pub mod list;
+#[cfg(windows)]
+mod memory_budget;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

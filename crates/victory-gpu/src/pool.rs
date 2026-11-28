@@ -38,14 +38,15 @@ const STAGING_KEPT: usize = 2;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Reclaim retired pieces even when streaming stops asking for new ones.
-pub(crate) fn room(memory: Option<[u64; 4]>, headroom: Option<u64>, now: u64) {
-    let textures = spares(memory, crate::host::keep_freed(), headroom);
+pub(crate) fn room(budget: crate::memory_budget::Budget, now: u64) {
+    let headroom = budget.system_headroom();
+    let textures = spares(budget.video, crate::host::keep_freed() && !budget.local_limited, headroom);
     {
         let mut pool = lock(&TEXTURES);
         pool.maintain(now, textures);
         SPARES.store(textures, Ordering::Relaxed);
     }
-    lock(&STAGING).maintain(now, staging_spares(headroom));
+    lock(&STAGING).maintain(now, if budget.staging_can_grow() { staging_spares(headroom) } else { 0 });
 }
 
 fn staging_spares(headroom: Option<u64>) -> usize {
@@ -383,18 +384,8 @@ impl Drop for StagingPiece {
 }
 
 /// Cap new speculative allocations while the game is short of RAM or commit.
-fn staging_growth_allowed(now: u64) -> bool {
-    use std::sync::atomic::AtomicU64;
-    static NEXT_SAMPLE: AtomicU64 = AtomicU64::new(0);
-    static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
-    let next = NEXT_SAMPLE.load(Ordering::Relaxed);
-    if now >= next
-        && NEXT_SAMPLE.compare_exchange(next, now.saturating_add(32), Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(bytes) = crate::host::ram_headroom()
-    {
-        HEADROOM.store(bytes, Ordering::Relaxed);
-    }
-    HEADROOM.load(Ordering::Relaxed) >= 512 << 20
+fn staging_growth_allowed() -> bool {
+    crate::memory_budget::current().staging_can_grow()
 }
 
 type PooledUpload = (StagingPiece, ID3D12Resource, u64, *mut u8);
@@ -403,7 +394,7 @@ type PooledUpload = (StagingPiece, ID3D12Resource, u64, *mut u8);
 /// allocation. `Err(())` defers speculative work until there is room.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64, speculative: bool) -> Result<Option<PooledUpload>, ()> {
     let now = now();
-    let may_grow = !speculative || staging_growth_allowed(now);
+    let may_grow = !speculative || staging_growth_allowed();
     let result = if on() && bytes > 0 && bytes <= BLOCK / 2 {
         // Copies from a buffer begin at multiples of 512.
         let bytes = bytes.next_multiple_of(512);
