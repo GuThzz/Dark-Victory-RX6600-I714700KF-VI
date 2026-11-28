@@ -1279,12 +1279,12 @@ mod tests {
         let src = stream(&t, &BC4_LANES, 1, &[b0, b1]);
         let mut dst = [0u8; 16];
         decode(4, &src, &mut dst, &t).unwrap();
-        let block = |e0: u8, e1: u8, ix: &dyn Fn(usize) -> usize| {
-            let bits = (0..16).fold(0u64, |a, p| a | BC4_CODE[ix(p)] << (16 + 3 * p));
-            (u64::from(e0) | u64::from(e1) << 8 | bits).to_le_bytes()
-        };
-        assert_eq!(dst[..8], block(138, 125, &|p| p & 7));
-        assert_eq!(dst[8..], block(139, 126, &|p| (p + 1) & 7));
+        // Independent bcpack-rs BC4 assembly, revision 2d6333b03af4eaa33b2cffe9a8ab0439424955dd.
+        // The oracle used the same synthetic lane symbols and identity pair table.
+        assert_eq!(
+            dst,
+            [0x8a, 0x7d, 0xd0, 0x58, 0x3f, 0xd0, 0x58, 0x3f, 0x8b, 0x7e, 0x1a, 0xeb, 0x07, 0x1a, 0xeb, 0x07]
+        );
     }
 
     #[test]
