@@ -9078,6 +9078,51 @@ impl Batch {
         }
     }
 
+    /// Drops the spans already known to copy nothing before the kernel is
+    /// asked about them or worker threads are woken. In parallel when there
+    /// are many: most of a frame's refreshes copy nothing, and asking about
+    /// all of them dominated the write-watch time.
+    fn drop_noop(spans: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+        if spans.is_empty() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let all = spans.len();
+        if spans.len() > Self::REFRESH_PARALLEL_FILTER {
+            use std::sync::atomic::AtomicBool;
+            let width = Self::REFRESH_GROUP;
+            let shared = std::sync::Arc::new(std::mem::take(spans));
+            let keep: std::sync::Arc<Vec<AtomicBool>> =
+                std::sync::Arc::new((0..shared.len()).map(|_| AtomicBool::new(false)).collect());
+            {
+                let shared = shared.clone();
+                let keep = keep.clone();
+                crate::shadow::wide_each(shared.len().div_ceil(width), move |i| {
+                    let from = i * width;
+                    let to = (from + width).min(shared.len());
+                    for (j, (shadow, a, b)) in shared[from..to].iter().enumerate() {
+                        keep[from + j].store(!shadow.nothing_new(*a, *b - *a), Ordering::Relaxed);
+                    }
+                });
+            }
+            let mut out = Vec::with_capacity(shared.len());
+            for (i, span) in std::sync::Arc::try_unwrap(shared)
+                .unwrap_or_else(|shared| (*shared).clone())
+                .into_iter()
+                .enumerate()
+            {
+                if keep[i].load(Ordering::Relaxed) {
+                    out.push(span);
+                }
+            }
+            *spans = out;
+        } else {
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+        }
+        #[cfg(feature = "diagnostics")]
+        FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+    }
+
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
@@ -9144,17 +9189,11 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // Those known to copy nothing are dropped here, before anything is
+        // asked of the kernel or any thread woken, in parallel when many.
         let mut spans = spans;
+        Self::drop_noop(&mut spans);
         let width = if spans.len() > Self::REFRESH_PARALLEL_FILTER { Self::REFRESH_GROUP } else { 1 };
-        if width == 1 {
-            #[cfg(feature = "diagnostics")]
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
@@ -9307,16 +9346,10 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         let light = crate::watch::light();
-        let width = if self.refreshes.len() > Self::REFRESH_PARALLEL_FILTER { Self::REFRESH_GROUP } else { 1 };
-        if light && width == 1 {
-            let started = std::time::Instant::now();
-            #[cfg(feature = "diagnostics")]
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+        if light {
+            Self::drop_noop(&mut self.refreshes);
         }
+        let width = if self.refreshes.len() > Self::REFRESH_PARALLEL_FILTER { Self::REFRESH_GROUP } else { 1 };
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
