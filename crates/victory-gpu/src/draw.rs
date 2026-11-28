@@ -2674,7 +2674,7 @@ impl State {
             crate::texture::STAGING_DEFERRED.set(false);
             crate::texture::SOURCE_DEFERRED.set(false);
             let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
-                crate::texture::ahead::take(resource, first, there.filter(|_| partly.is_none()).unwrap_or(u64::MAX))
+                crate::texture::ahead::take(resource, first, there.unwrap_or(u64::MAX))
             } else {
                 None
             };
@@ -2702,7 +2702,7 @@ impl State {
             {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
-                crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                crate::texture::PICKING.set(Some(there.unwrap_or(u64::MAX)));
                 readable(list, sampled.kind, view, BufferAccess::Write);
                 crate::texture::PICKING.set(None);
             }

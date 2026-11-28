@@ -74,17 +74,16 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+static RETIRED_DESCRIPTORS: OnceLock<Mutex<retired::DescriptorRetirements<ID3D12Resource>>> = OnceLock::new();
+#[cfg(feature = "diagnostics")]
+static RETIRED_DESCRIPTOR_DUPLICATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A retired object, dropped on whatever thread finishes the submission.
-#[allow(dead_code)]
-enum Retired {
-    Any(Box<dyn std::any::Any>),
-    /// What a descriptor slot showed: 20,000 a frame, without a box each.
-    Resource(ID3D12Resource),
-}
+struct Retired(#[allow(dead_code)] Box<dyn std::any::Any>);
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
 unsafe impl Send for Retired {}
@@ -474,7 +473,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+        .push_back((started, Retired(Box::new(object))));
 }
 
 /// [`retire`] for a resource.
@@ -487,7 +486,15 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    let identity = object.as_raw() as usize;
+    let duplicate = RETIRED_DESCRIPTORS.get_or_init(|| Mutex::new(retired::DescriptorRetirements::new()))
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .keep(identity, started, object);
+    #[cfg(feature = "diagnostics")]
+    if duplicate.is_some() {
+        RETIRED_DESCRIPTOR_DUPLICATES.fetch_add(1, Ordering::Relaxed);
+    }
+    drop(duplicate);
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -509,42 +516,33 @@ fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
         retired.drain(..n).collect()
     };
     drop(done);
+    if let Some(retired) = RETIRED_DESCRIPTORS.get() {
+        let done = retired.lock().unwrap_or_else(|e| e.into_inner()).release_through(finished);
+        drop(done);
+    }
 }
-
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Pipeline ownership counts, not extra memory charges.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn memory_owners() -> (u64, u64, usize, usize, u64, usize, usize) {
+pub(crate) fn memory_owners() -> (u64, u64, usize, usize, u64, usize, u64) {
     let (started, finished) = submissions();
-    let (retired, retired_age, mut descriptor_resources) = {
+    let (other, other_age) = {
         let queue = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut age = 0;
-        let resources: Vec<usize> = queue
-            .iter()
-            .filter_map(|(at, entry)| {
-                age = age.max(started.saturating_sub(*at));
-                match entry {
-                    Retired::Resource(resource) => Some(resource.as_raw() as usize),
-                    Retired::Any(_) => None,
-                }
-            })
-            .collect();
-        (queue.len(), age, resources)
+        let age = queue.iter().map(|(at, _)| started.saturating_sub(*at)).max().unwrap_or(0);
+        (queue.len(), age)
     };
-    let descriptor_references = descriptor_resources.len();
-    descriptor_resources.sort_unstable();
-    descriptor_resources.dedup();
+    let (descriptors, descriptor_age) = RETIRED_DESCRIPTORS.get().map_or((0, 0), |queue| {
+        queue.lock().unwrap_or_else(|e| e.into_inner()).usage(started)
+    });
     let flights = line().line.len();
-    (started, finished, flights, retired, retired_age, descriptor_references, descriptor_resources.len())
+    let duplicates = RETIRED_DESCRIPTOR_DUPLICATES.load(Ordering::Relaxed);
+    (started, finished, flights, other + descriptors, other_age.max(descriptor_age), descriptors, duplicates)
 }
 
 #[cfg(feature = "diagnostics")]
@@ -4501,6 +4499,7 @@ mod place;
 pub(crate) mod publication;
 pub(crate) mod coherence;
 mod gpu_upload;
+mod retired;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]

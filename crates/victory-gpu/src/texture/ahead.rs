@@ -52,6 +52,7 @@ pub(crate) struct Job {
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
     charge: u64,
+    observed: u64,
     completed: AtomicU8,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
@@ -153,7 +154,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         return turned_down();
     }
     let job = Arc::new(Job {
-        staging, copy, charge, asked: std::time::Instant::now(),
+        staging, copy, charge, observed: there, asked: std::time::Instant::now(),
         completed: AtomicU8::new(PENDING), then: Mutex::new(Some(Vec::new())),
     });
     way.push((job.copy.serial, job.clone()));
@@ -265,7 +266,7 @@ impl Worker {
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
             let (ready, retry): (Vec<_>, Vec<_>) = jobs.into_iter()
-                .partition(|job| job.staging.prepare_indexed());
+                .partition(|job| job.staging.prepare_indexed(job.observed));
             #[cfg(feature = "diagnostics")]
             WORK[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             finish(retry, false);
@@ -481,7 +482,7 @@ mod tests {
         // The fixture cannot be remapped. Run the production detiling
         // path under a blocking guard so concurrent watch tests cannot
         // turn this readback test into a nonblocking remap retry.
-        assert!(job.staging.prepare_indexed_using(|| Some(crate::watch::title_memory_reading())));
+        assert!(job.staging.prepare_indexed_using(job.observed, || Some(crate::watch::title_memory_reading())));
         job.then(move || told.send(1).unwrap());
         same.then(move || also.send(2).unwrap());
         send(&job);

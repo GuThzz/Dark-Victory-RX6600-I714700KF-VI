@@ -54,7 +54,7 @@ For telemetry-only reviews, export the resource and pipeline samples without com
 & scripts/measure-resources.ps1 -Run $run -FromUtc $start -UntilUtc $end -OutputDirectory $report
 ```
 
-The resource rows separate descriptor references waiting for retirement from unique D3D12 resources. They also separate the age of current copy-queue work from the historical maximum age of completed jobs. Indexed preparation counters separate mapping contention, missing source bytes and failed detiling. The copy worker reports cumulative preparation and copy-and-fence times. These values are summed across workers.
+The resource rows report the D3D12 descriptor resources waiting for retirement and the cumulative number of duplicate references coalesced. In older logs the reference and unique-resource counts can differ. The rows also separate the age of current copy-queue work from the historical maximum age of completed jobs. Indexed preparation counters separate mapping contention, missing source bytes and failed detiling. The coverage regression counter tracks the subset of unavailable reads where fewer bytes were mapped than when streaming selected the upload. The copy worker reports cumulative preparation and copy-and-fence times. These values are summed across workers.
 
 Use the frame number and timestamp to correlate late intervals with texture activity, shader and pipeline work, and changes in memory and budget. The periodic records establish coincidence. A targeted follow-up trace establishes causality. Preserve the process exit status and any device-loss records alongside the route notes.
 

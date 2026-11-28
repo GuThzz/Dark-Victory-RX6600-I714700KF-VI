@@ -908,10 +908,10 @@ fn log_memory() {
         let [card_buffers, card_compare] = crate::shadow::card_storage();
         let [pool_textures_mib, pool_staging_mib] = crate::pool::memory();
         let (submitted, finished, relay_items, retired_objects, oldest_retired_submissions,
-            retired_descriptor_references, retired_unique_descriptor_resources) = crate::host::memory_owners();
+            retired_descriptor_references, retired_descriptor_duplicates_coalesced) = crate::host::memory_owners();
         let budget = crate::memory_budget::last_sample();
         let ahead = crate::texture::ahead::usage(budget);
-        let [indexed_mapping_busy, indexed_source_unreadable, indexed_detile_failed] =
+        let [indexed_mapping_busy, indexed_source_unreadable, indexed_detile_failed, indexed_coverage_regressed] =
             crate::texture::INDEXED_PREPARATION.each_ref().map(|count| count.load(Relaxed));
         tracing::info!(
             target: "victory_gpu::resource_usage",
@@ -935,11 +935,12 @@ fn log_memory() {
             scratch_spare_bytes = alive[4], list_upload_bytes = alive[7],
             shader_container_bytes = kept[1], shader_translation_bytes = kept[3], pipeline_library_mapped_bytes = kept[4],
             submitted, finished, relay_items, retired_objects, oldest_retired_submissions,
-            retired_descriptor_references, retired_unique_descriptor_resources,
+            retired_descriptor_references, retired_unique_descriptor_resources = retired_descriptor_references,
+            retired_descriptor_duplicates_coalesced,
             retired_other_objects = retired_objects.saturating_sub(retired_descriptor_references),
             system_pressure_limited = budget.system_limited, local_pressure_limited = budget.local_limited,
             staging_can_grow = budget.staging_can_grow(),
-            indexed_mapping_busy, indexed_source_unreadable, indexed_detile_failed,
+            indexed_mapping_busy, indexed_source_unreadable, indexed_detile_failed, indexed_coverage_regressed,
             ahead_pending = ahead.pending, ahead_pending_bytes = ahead.pending_bytes,
             ahead_oldest_pending_us = ahead.oldest_us, ahead_completed = ahead.completed,
             ahead_completed_max_age_us = ahead.completed_max_age_us, ahead_failed = ahead.failed,
