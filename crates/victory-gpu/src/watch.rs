@@ -2382,8 +2382,8 @@ pub struct KernelWrite(usize, usize);
 /// The lock protects range records, never the I/O or the texture copy.
 struct StreamMemory {
     next: u64,
-    writes: Vec<(u64, std::ops::Range<usize>)>,
-    snapshots: Vec<(u64, std::ops::Range<usize>, bool)>,
+    writes: Vec<(u64, StreamRange)>,
+    snapshots: Vec<(u64, StreamRange, bool)>,
 }
 
 static STREAM_MEMORY: Mutex<StreamMemory> =
@@ -2393,8 +2393,28 @@ fn stream_memory() -> std::sync::MutexGuard<'static, StreamMemory> {
     STREAM_MEMORY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn overlaps_stream(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bool {
-    !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
+struct StreamRange {
+    address: std::ops::Range<usize>,
+    backing: Option<(u64, std::ops::Range<u64>)>,
+}
+
+impl StreamRange {
+    fn new(at: usize, len: usize) -> Self {
+        let address = at..at.saturating_add(len);
+        let backing = crate::inplace::physical_backing(at, len)
+            .map(|(id, offset)| (id, offset..offset.saturating_add(len as u64)));
+        Self { address, backing }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        fn touches<T: Ord>(a: &std::ops::Range<T>, b: &std::ops::Range<T>) -> bool {
+            !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
+        }
+        touches(&self.address, &other.address)
+            || self.backing.as_ref().zip(other.backing.as_ref()).is_some_and(|((a, ar), (b, br))| {
+                a == b && touches(ar, br)
+            })
+    }
 }
 
 /// Keeps a DirectStorage destination ineligible for a new texture snapshot
@@ -2403,12 +2423,12 @@ fn overlaps_stream(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bo
 pub struct StreamWrite(u64);
 
 pub fn stream_writing(at: usize, len: usize) -> StreamWrite {
-    let range = at..at.saturating_add(len);
+    let range = StreamRange::new(at, len);
     let mut memory = stream_memory();
     memory.next += 1;
     let id = memory.next;
     for (_, read, valid) in &mut memory.snapshots {
-        *valid &= !overlaps_stream(read, &range);
+        *valid &= !read.overlaps(&range);
     }
     memory.writes.push((id, range));
     StreamWrite(id)
@@ -2426,9 +2446,9 @@ impl Drop for StreamWrite {
 pub(crate) struct StreamSnapshot(Option<u64>);
 
 pub(crate) fn stream_snapshot(at: usize, len: usize) -> Option<StreamSnapshot> {
-    let range = at..at.saturating_add(len);
+    let range = StreamRange::new(at, len);
     let mut memory = stream_memory();
-    if memory.writes.iter().any(|(_, write)| overlaps_stream(&range, write)) {
+    if memory.writes.iter().any(|(_, write)| range.overlaps(write)) {
         return None;
     }
     memory.next += 1;

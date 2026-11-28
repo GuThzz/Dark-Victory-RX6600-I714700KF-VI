@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
 
-use crate::inplace::{Placed, cover, stretch};
+use crate::inplace::{Placed, cover, physical_backing, stretch};
 
 const K64: u64 = 64 << 10;
 
@@ -85,12 +85,16 @@ struct Region {
     start: u64,
     end: u64,
     heap: ID3D12Heap,
+    backing: (u64, u64),
+    /// Exact aligned spans, sharing the bytes already owned by this region.
+    buffers: std::collections::BTreeMap<(u64, u64), ID3D12Resource>,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Region {}
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+pub(crate) static REUSED: AtomicU64 = AtomicU64::new(0);
 static OPENED_REGION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The lowest start and highest end of every region (both 0: none), for a
@@ -160,8 +164,13 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
+    let (backing, offset) = physical_backing(at as usize, (end - at) as usize)
+        .ok_or_else(|| (3, "the aligned range has no contiguous backing".to_owned()))?;
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
+    let i = match regions.iter().position(|r| {
+        backing == r.backing.0 && r.backing.1 <= offset
+            && offset.checked_add(end - at).is_some_and(|to| to <= r.backing.1 + r.end - r.start)
+    }) {
         Some(i) => i,
         None => {
             // Existing GPU descriptors may retain the old alias. Limit the
@@ -180,8 +189,19 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
             n
         }
     };
-    let region = &regions[i];
-    let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
+    let region = &mut regions[i];
+    let span = (offset - region.backing.1, end - at);
+    let buffer = if let Some(buffer) = region.buffers.get(&span) {
+        REUSED.fetch_add(1, Ordering::Relaxed);
+        buffer.clone()
+    } else {
+        let buffer = crate::inplace::place(device, &region.heap, span.0, span.1)
+            .map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
+        if region.buffers.len() < 256 {
+            region.buffers.insert(span, buffer.clone());
+        }
+        buffer
+    };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
@@ -210,6 +230,9 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first > at || first + bytes < end || offset % K64 != 0 {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
+    let backing = physical_backing(first as usize, bytes as usize)
+        .filter(|&(_, found)| found == offset)
+        .ok_or_else(|| (3, "the graphics section changed".to_owned()))?;
     // SAFETY: the section of a view the title has; the runtime keeps its
     // handle open while a view of it is there, and the range is inside it.
     let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
@@ -236,7 +259,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             );
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            Ok(Region { start: first, end: first + bytes, heap, backing, buffers: Default::default() })
         }
         Err(e) => {
             unmap();

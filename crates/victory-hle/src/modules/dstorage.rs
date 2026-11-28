@@ -768,7 +768,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(job) = lanes.start(victory_gpu::streaming_scratch_limit()) else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -776,7 +776,10 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = {
+            let _scratch = victory_gpu::streaming_scratch(job.staging);
+            execute(&job.request)
+        };
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -834,21 +837,29 @@ impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
-    fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
+    fn start(&mut self, system_limit: u64) -> Option<Job> {
+        let limit = self.staging.min(system_limit);
+        let mut blocked = false;
+        let next = self.lanes.iter().filter_map(|(&id, lane)| {
+            let (seq, read) = lane.reads.front()?;
+            let staging = staging_bytes(&read.request);
+            // A single oversized decode can run. A blocked decode does not
+            // stop a direct read at the head of another queue.
+            if staging > 0 && self.staged > 0 && self.staged.saturating_add(staging) > limit {
+                blocked = true;
+                return None;
+            }
+            Some((self.clock[lane.class], lane.class, lane.clock, *seq, id, staging))
+        }).min();
+        let Some((_, class, _, _, id, staging)) = next else {
+            if blocked {
+                self.starved = true;
+                self.refused += 1;
+            }
+            return None;
+        };
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if staging > 0 && self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
-        }
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
@@ -1663,10 +1674,10 @@ fn into_destination(
         // was uploaded without them (`xmem::pages_written`).
         let written = filled.as_ref().copied().unwrap_or(len);
         if let Some(stream) = stream {
-            drop(stream);
             if written != 0 {
                 victory_gpu::kernel_will_write(at, written);
             }
+            drop(stream);
         } else {
             victory_gpu::title_memory_written(at, written, false);
         }
@@ -1708,9 +1719,8 @@ fn into_pages(
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let writing = super::xmem::pages_writing(pages, offset, len);
+        let _writing = super::xmem::pages_writing(pages, offset, len);
         let filled = fill(window.bytes());
-        drop(writing);
         super::xmem::pages_written(pages, offset, filled.as_ref().copied().unwrap_or(len));
         return filled.map(drop);
     }
@@ -1726,7 +1736,11 @@ fn into_pages(
     });
     let write = || {
         let _writing = super::xmem::pages_writing(pages, offset, n);
-        super::xmem::write_physical(pages, offset, &data[..n])
+        let written = super::xmem::write_physical(pages, offset, &data[..n]);
+        if written {
+            super::xmem::pages_written(pages, offset, n);
+        }
+        written
     };
     let mut written = write();
     let mut tries = 0;
@@ -1736,7 +1750,6 @@ fn into_pages(
         written = write();
     }
     if written {
-        super::xmem::pages_written(pages, offset, n);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }
@@ -2307,7 +2320,7 @@ mod tests {
         (0..3).for_each(|id| l.submit(id, false));
         let mut started = [0u32; 3];
         for _ in 0..330 {
-            let job = l.start().unwrap();
+            let job = l.start(u64::MAX).unwrap();
             started[job.lane as usize] += 1;
             l.finish(&job, Ok(()));
         }
@@ -2319,28 +2332,46 @@ mod tests {
 
     #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
-        let mut l = lanes(100);
+        let mut l = lanes(200);
         l.lanes.insert(0, Lane::new(0, 64));
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, 0, 1000); // raw: straight to its destination
         l.submit(0, false);
-        let first = l.start().unwrap();
-        assert!(l.start().is_none(), "60 + 60 > 100");
+        let first = l.start(100).unwrap();
+        assert!(l.start(100).is_none(), "60 + 60 exceeds the shared limit of 100");
         l.finish(&first, Ok(()));
-        let second = l.start().unwrap();
-        let raw = l.start().unwrap();
+        let second = l.start(u64::MAX).unwrap();
+        let raw = l.start(u64::MAX).unwrap();
         assert_eq!((second.staging, raw.staging), (60, 0));
         // Alone, a request larger than the buffer still runs.
         read(&mut l, 0, ZLIB, 500);
         l.submit(0, false);
-        assert!(l.start().is_none());
+        assert!(l.start(u64::MAX).is_none());
         l.finish(&second, Ok(()));
-        let large = l.start().unwrap();
+        let large = l.start(u64::MAX).unwrap();
         read(&mut l, 0, 0, 20);
         l.submit(0, false);
-        assert_eq!(l.start().unwrap().staging, 0, "direct I/O needs no staging");
+        assert_eq!(l.start(u64::MAX).unwrap().staging, 0, "direct I/O needs no staging");
         l.finish(&large, Ok(()));
+    }
+
+    #[test]
+    fn a_staging_wait_leaves_other_lanes_free_to_read_directly() {
+        let mut l = lanes(100);
+        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        read(&mut l, 0, ZLIB, 60);
+        read(&mut l, 0, ZLIB, 60);
+        l.submit(0, false);
+        let first = l.start(100).unwrap();
+        read(&mut l, 1, 0, 10);
+        l.submit(1, false);
+        let direct = l.start(100).unwrap();
+        assert_eq!((direct.lane, direct.staging), (1, 0));
+        assert!(l.start(100).is_none());
+        l.finish(&first, Ok(()));
+        assert_eq!(l.start(100).unwrap().lane, 0);
     }
 
     #[test]
@@ -2375,7 +2406,7 @@ mod tests {
             entry.store(E_PENDING, Ordering::Release);
         }
         l.submit(0, false);
-        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        let jobs: Vec<Job> = (0..3).map(|_| l.start(u64::MAX).unwrap()).collect();
         // The last read and the first finish; the second then fails.
         l.finish(&jobs[2], Ok(()));
         l.finish(&jobs[0], Ok(()));

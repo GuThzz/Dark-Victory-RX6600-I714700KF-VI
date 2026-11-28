@@ -645,9 +645,10 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
+    let budget = crate::memory_budget::current();
+    if budget.local_limited || budget.video.is_some_and(|[budget, used, ..]| {
+        used.saturating_add(size) > budget / 10 * 8
+    }) {
         return None;
     }
     if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {

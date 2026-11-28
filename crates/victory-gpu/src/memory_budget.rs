@@ -48,7 +48,8 @@ impl Budget {
         if !self.staging_can_grow() || self.local_limited {
             return 0;
         }
-        ceiling.min(self.system_headroom().unwrap_or(4 * ceiling) / 8)
+        let headroom = self.system_headroom().unwrap_or(4 * ceiling);
+        ceiling.min(headroom.saturating_sub(streaming_scratch_bytes()) / 8)
     }
 }
 
@@ -57,7 +58,6 @@ static LAST: Mutex<Budget> = Mutex::new(Budget {
 });
 
 /// Inspection leaves the admission policy and its sampling cadence alone.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn last_sample() -> Budget {
     *LAST.lock().unwrap_or_else(|error| error.into_inner())
 }
@@ -75,6 +75,36 @@ pub(crate) fn current() -> Budget {
         *last
     } else {
         *LAST.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+static STREAM_SCRATCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn streaming_scratch_bytes() -> u64 {
+    STREAM_SCRATCH.load(Relaxed)
+}
+
+fn stream_limit(budget: Budget) -> u64 {
+    budget.system_headroom().map_or(u64::MAX, |headroom| headroom / 16)
+}
+
+/// Use the latest Windows sample, keeping DXGI calls outside scheduler locks.
+pub fn streaming_scratch_limit() -> u64 {
+    stream_limit(last_sample())
+}
+
+/// Transient bytes reserved for a decode or scatter request while its worker runs.
+#[must_use]
+pub struct StreamingScratch(u64);
+
+pub fn streaming_scratch(bytes: u64) -> StreamingScratch {
+    STREAM_SCRATCH.fetch_add(bytes, Relaxed);
+    StreamingScratch(bytes)
+}
+
+impl Drop for StreamingScratch {
+    fn drop(&mut self) {
+        STREAM_SCRATCH.fetch_sub(self.0, Relaxed);
     }
 }
 
@@ -114,6 +144,13 @@ mod tests {
         let recovered = between.observed(Some([900 * MIB, 1800 * MIB]), Some([8000, 7000, 5000, 4000]));
         assert!(!recovered.system_limited && !recovered.local_limited);
         assert_eq!(recovered.prefetch_bytes(96 * MIB), 96 * MIB);
+    }
+
+    #[test]
+    fn streaming_admission_leaves_headroom_for_the_title() {
+        assert_eq!(stream_limit(Budget::default()), u64::MAX);
+        let budget = Budget::default().observed(Some([8 << 30, 256 << 20]), None);
+        assert_eq!(stream_limit(budget), 16 << 20);
     }
 
     #[test]

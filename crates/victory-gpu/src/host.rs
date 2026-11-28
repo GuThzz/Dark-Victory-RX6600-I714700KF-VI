@@ -2817,6 +2817,8 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    texture_uploads: Vec<crate::texture::incremental::Pending>,
+    texture_upload_pieces: Vec<crate::pool::StagingPiece>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -2849,6 +2851,8 @@ impl Deferred {
         self.framegen = None;
         self.copies.clear();
         self.recorded_buffers = None;
+        self.texture_uploads.clear();
+        self.texture_upload_pieces.clear();
         self.uploads.clear();
         self.upload_bytes = 0;
         self.kept.clear();
@@ -3428,6 +3432,65 @@ fn flying() -> bool {
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
+/// Immutable CPU consumers, compiled once if the relay will have to wait.
+#[derive(Default)]
+struct PublicationReads {
+    direct: Vec<(usize, usize)>,
+    fills: Vec<(usize, usize)>,
+    dynamic: bool,
+}
+
+impl PublicationReads {
+    fn new(runs: &[&HostList]) -> Self {
+        let mut reads = Self::default();
+        for list in runs {
+            for step in &list.deferred().copies {
+                match step {
+                    &Step::Copy(dst, src, len) => {
+                        reads.direct.push((dst, dst + len));
+                        reads.fills.push((src, len));
+                    }
+                    &Step::Fill(_, src, len, ..) => reads.fills.push((src, len)),
+                    Step::Texture(staging) => {
+                        let (at, len) = staging.memory();
+                        reads.direct.push((at, at + len));
+                    }
+                    &Step::Host(_, (at, end)) => reads.direct.push((at, end)),
+                    Step::Run(_) | Step::Placed(_) => reads.dynamic = true,
+                    Step::Refresh(..) | Step::GpuWrite(..) => {}
+                }
+            }
+        }
+        let ranges = std::mem::take(&mut reads.direct);
+        join_ranges(&mut reads.direct, ranges);
+        reads.fills.sort_unstable();
+        reads.fills.dedup();
+        reads
+    }
+
+    fn overlaps(&self, written: &[(usize, usize)]) -> bool {
+        self.direct.iter().any(|&(at, end)| touches(written, at, end))
+            || self.fills.iter().any(|&(at, len)| read_blocked(written, at, len))
+    }
+
+    fn is_blocked(&self, written: &[(usize, usize)], runs: &[&HostList]) -> bool {
+        if self.dynamic {
+            blocked_by(written, runs, false).is_some()
+        } else {
+            self.overlaps(written)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn publication_wait_checks_only_intersecting_producers() {
+    let reads = PublicationReads { direct: vec![(0x1000, 0x2000), (0x4000, 0x5000)], ..PublicationReads::default() };
+    assert!(reads.overlaps(&[(0x1500, 0x1800)]));
+    assert!(reads.overlaps(&[(0x4800, 0x6000)]));
+    assert!(!reads.overlaps(&[(0x2000, 0x4000), (0x5000, 0x6000)]));
+}
+
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     let (written, copies) = {
         let line = line();
@@ -3665,6 +3728,13 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 },
+                &Step::Host(_, (at, end)) if touches(written, at, end) => {
+                    #[cfg(feature = "diagnostics")]
+                    if count {
+                        blame("a host preparation read", written, at, end - at);
+                    }
+                    return Some(WHY_READ);
+                }
                 Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
             }
         }
@@ -5599,15 +5669,16 @@ impl Host {
         f.fetch_peak = f.fetch_peak.max(total);
         let keep = f.buffer.as_ref().map_or(0, |b| b.2);
         let mut size = keep;
+        let budget = crate::memory_budget::current();
         if total > keep {
-            size = total.next_multiple_of(FETCH_STEP);
+            size = if budget.staging_can_grow() { total.next_multiple_of(FETCH_STEP) } else { total };
         } else if f.last_buffer_check.elapsed() >= std::time::Duration::from_secs(4) {
             // A quiet window alone is normal. Reclaim only a material saving
             // under pressure to avoid reallocating during brief scene changes.
             let recent = f.fetch_peak.next_multiple_of(FETCH_STEP);
             if recent <= keep / 2
                 && keep - recent >= 2 * FETCH_STEP
-                && ram_headroom().is_some_and(|bytes| bytes < 1 << 30)
+                && !budget.staging_can_grow()
             {
                 size = recent;
             }
@@ -5889,10 +5960,14 @@ impl Host {
             *lists = 0;
             let mut ranges = Vec::new();
             for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                match item {
+                    Late::Run(flight) => {
+                        *lists += flight.order.len().max(1);
+                        ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
+                        ranges.extend(flight.texture_back_ranges.iter().copied());
+                    }
+                    &Late::Write(at, _, len) => ranges.push((at, at.saturating_add(len))),
+                    Late::Signal(_) => {}
                 }
             }
             join_ranges(written, ranges);
@@ -6119,7 +6194,8 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.texture_back_ranges.iter().copied())
+                    .chain(sent.writes.iter().map(|&(at, _, len)| (at, at.saturating_add(len)))),
             );
             *flying += order.len();
             *target = *submitted;
@@ -6177,7 +6253,8 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.texture_back_ranges.iter().copied())
+                    .chain(sent.writes.iter().map(|&(at, _, len)| (at, at.saturating_add(len)))),
             );
             *flying += 1;
             *target = *submitted;
@@ -6379,7 +6456,7 @@ impl Host {
         mut stale: Vec<StaleSpan<'a>>,
         ranges: &[(usize, usize)],
     ) {
-        if relay_exact() && card_steps::stage() > 0 {
+        if relay_exact() && (card_steps::stage() > 0 || recorded_buffers()) {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
@@ -6443,8 +6520,9 @@ impl Host {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
+                let reads = PublicationReads::new(runs);
                 relay_wait(why, |line| {
-                    blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    !reads.is_blocked(&line.written, runs) && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
             } else {
                 self.settle(&mut submitted, why);
@@ -6571,7 +6649,13 @@ impl Host {
             }
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(self, &mut preludes) {
+            let pending = list.deferred().texture_uploads.clone();
+            let mut updates = Vec::new();
+            if !pending.is_empty() {
+                batch.refresh_textures();
+                updates.extend(pending.iter().filter_map(|upload| upload.prepare(self, list)));
+            }
+            if let Some(prelude) = list.prelude(self, &mut preludes, &updates) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -6685,6 +6769,10 @@ impl Host {
                 let deferred = list.deferred();
                 texture_back_ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
                 has_raw_readback |= !deferred.backs.is_empty();
+                texture_back_ranges.extend(deferred.backs.iter().filter_map(|(_, at, [row, rows, pitch])| {
+                    let end = at + rows.checked_sub(1)? * pitch + row;
+                    Some((*at, end))
+                }));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             let publishes_to_title = has_raw_readback || !back.is_empty() || !texture_back_ranges.is_empty()
@@ -7548,6 +7636,7 @@ impl HostList {
         &self,
         host: &Host,
         preludes: &mut Option<StatePreludes>,
+        updates: &[crate::texture::incremental::Update],
     ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -7603,13 +7692,26 @@ impl HostList {
                 }
             }
         }
+        for update in updates {
+            let copy = &update.copy;
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            if copying.insert(key, COPY_DEST).is_none() {
+                let real = copy.state.load(Ordering::Relaxed);
+                if real != COPY_DEST {
+                    to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                    }
+                }
+            }
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && updates.is_empty() {
             return None;
         }
         let batch = preludes.get_or_insert_with(|| {
@@ -7625,6 +7727,9 @@ impl HostList {
             }
             for (depth, twin, colour) in &syncs {
                 record_twin_copy(list, &depth.texture, twin, *colour);
+            }
+            for update in updates {
+                update.record(list);
             }
             if !barriers.is_empty() {
                 list.ResourceBarrier(&barriers);
@@ -7892,6 +7997,17 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+    }
+
+    /// Immutable texture-copy source, kept alive until the list is reset.
+    pub(crate) fn texture_upload(&self, host: &Host, bytes: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        if let Ok(Some((piece, buffer, at, data))) = crate::pool::staging(host, bytes, true) {
+            self.deferred().texture_upload_pieces.push(piece);
+            return Some((buffer, at, data));
+        }
+        let (buffer, data) = host.upload_buffer(bytes)?;
+        self.deferred().hold_upload(buffer.clone(), bytes);
+        Some((buffer, 0, data))
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -8245,6 +8361,10 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    pub(crate) fn defer_texture_upload(&self, upload: crate::texture::incremental::Pending) {
+        self.deferred().texture_uploads.push(upload);
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`

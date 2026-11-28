@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod incremental;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -100,6 +101,8 @@ pub(crate) struct Staging {
 struct Last {
     hash: Option<Digest>,
     staged_versions: Vec<Option<blake3::Hash>>,
+    /// Versions queued on the direct queue by the incremental prelude.
+    scheduled_versions: Vec<Option<blake3::Hash>>,
     /// Fingerprint of the bytes recorded for an indexed upload.
     indexed_fingerprint: Option<u64>,
     indexed_coverage: u64,
@@ -833,6 +836,10 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             }
         }
     }
+    if picking.is_none() && incremental::eligible(&staging, &copy) {
+        incremental::queue(list, staging, copy);
+        return;
+    }
     // The host texture has the staging buffer's contents: only the check
     // at submission is left, and what it finds changed the next list that
     // samples the texture uploads (a frame late where every list of the
@@ -942,6 +949,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            staging.last.lock().unwrap_or_else(|e| e.into_inner()).scheduled_versions.clear();
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1267,7 +1275,21 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
+        let snapshot = if incremental::track_refresh(self) {
+            let Some(snapshot) = crate::watch::stream_snapshot(self.memory as usize, self.read) else {
+                return;
+            };
+            Some(snapshot)
+        } else {
+            None
+        };
         let read = self.refresh_now();
+        if snapshot.is_some_and(|snapshot| !snapshot.finish()) {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            last.hash = None;
+            last.asked = 0;
+            last.staged_versions.clear();
+        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
