@@ -2,7 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Build        target\diag (the default, the build all measurements are of) or target\release
+# -Build        diag or release; Series S uses the validated target directory when present
 # -Fullscreen   request DXGI exclusive fullscreen
 # -Windowed     use a decorated window up to 1600x900
 # -Native       use the original presentation and upscaling path
@@ -33,12 +33,12 @@ $performanceProfile = !$Native -and !$Safe -and $ConsoleProfile -eq 'series-s'
 $settings = @{
     VICTORY_DISPLAY_MODE = '1920x1080'
     VICTORY_BORDERLESS = if ($Fullscreen -or $Windowed -or $ConsoleProfile -ne 'series-s') { '0' } else { '1' }
-    VICTORY_AMBIENT_HISTORY_LIMIT = '0'
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
 }
+if (!$performanceProfile) { $settings.VICTORY_AMBIENT_HISTORY_LIMIT = '0' }
 if ($Windowed -or ($ConsoleProfile -ne 'series-s' -and !$Fullscreen)) {
     $settings.VICTORY_WINDOW_MAX = '1600x900'
 }
@@ -64,6 +64,13 @@ if ($performanceProfile) {
     $settings.VICTORY_INPLACE = '2'
     $settings.VICTORY_RECORDED_BUFFERS = '1'
     $settings.VICTORY_UAV_WRITE_PROOF = '1'
+    $settings.VICTORY_UPLOAD_AHEAD = '1'
+    $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS = '1'
+    $settings.VICTORY_PASS_TIMING = '0'
+    $settings.VICTORY_FRAME_SAMPLES = '0'
+    $settings.VICTORY_PIPELINE_BOOK = '0'
+    $settings.VICTORY_MEMORY_MAP = '0'
+    $settings.VICTORY_LOG = 'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info'
     $settings.VICTORY_CARD_BUFFERS_MB = '768'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'
     $settings.VICTORY_CARD_SMALL_MB = '256'
@@ -102,19 +109,10 @@ if ($performanceProfile) {
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
-if ($performanceProfile) {
-    $recordedBuild = Join-Path $PSScriptRoot "..\target\recorded-buffers-validated\$Build\victory.exe"
-    if (Test-Path -LiteralPath $recordedBuild -PathType Leaf) {
-        $victory = $recordedBuild
-    } elseif ($settings.VICTORY_FFX_DIR -and !(Test-Path -LiteralPath $victory -PathType Leaf)) {
-        foreach ($profile in 'gpu-upload-engine', 'ffx-perf-validated', 'fidelityfx') {
-            $fallback = Join-Path $PSScriptRoot "..\target\$profile\$Build\victory.exe"
-            if (Test-Path -LiteralPath $fallback -PathType Leaf) {
-                $victory = $fallback
-                break
-            }
-        }
-    }
+$validatedBuild = Join-Path $PSScriptRoot "..\target\series-s-coherence\$Build\victory.exe"
+if (($performanceProfile -or !(Test-Path -LiteralPath $victory -PathType Leaf)) -and
+    (Test-Path -LiteralPath $validatedBuild -PathType Leaf)) {
+    $victory = $validatedBuild
 }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
@@ -133,6 +131,8 @@ if ($PrepareOnly) {
         late_wait = $settings.VICTORY_LATE_WAIT
         in_place = $settings.VICTORY_INPLACE
         recorded_buffers = $settings.VICTORY_RECORDED_BUFFERS -eq '1'
+        upload_ahead = $settings.VICTORY_UPLOAD_AHEAD -eq '1'
+        partial_texture_uploads = $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS -eq '1'
         settings_file = $SettingsFile
         ultra_low = [bool]($performanceProfile -and $SettingsFile)
         borderless = $settings.VICTORY_BORDERLESS -eq '1' -and $settings.VICTORY_FULLSCREEN -ne '1'

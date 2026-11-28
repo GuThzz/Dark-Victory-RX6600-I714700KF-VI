@@ -13,10 +13,10 @@ developer or publisher.
 
 ## Does it run?
 
-Yes, through the prologue and into the playable map. The verified Dark milestone
-is **stable around 10 FPS in the final map segment** on the reference machine
-below. The work is not finished: the current target is **20 stable FPS**, with
-better memory headroom and no crashes during a full validation run.
+Yes, through the prologue and into the playable map. The default Series S profile
+was stable at **20–30 FPS with FidelityFX frame generation** in tested open-world
+stretches on the RX 6600 reference machine below. Those stretches rendered about
+10–15 native FPS and generated about 10–15 additional FPS.
 
 All performance numbers here are self-reported measurements from one machine.
 They are not guarantees for other scenes, drivers, or systems.
@@ -35,7 +35,17 @@ They are not guarantees for other scenes, drivers, or systems.
 
 ## Current milestone
 
-Verified milestone-15 result, measured in the final map segment:
+The November 28, 2026 open-world playtest used the Series S profile at
+1920×1080 borderless, Ultra Low graphics, FSR 4 Quality, frame generation and
+shader warm-up. Streaming and scene complexity still affect frame rate.
+
+| Metric | Result in tested gameplay stretches |
+|---|---:|
+| Native frame rate | About 10–15 FPS |
+| Generated frame rate | About 10–15 FPS |
+| Combined frame rate | **20–30 FPS** |
+
+Historical milestone-15 measurements from the final map segment:
 
 | Metric | Result |
 |---|---:|
@@ -51,14 +61,11 @@ Verified milestone-15 result, measured in the final map segment:
 
 The next validation target is:
 
-- Average frame rate of at least **20 FPS**.
-- 95% of frames at or below **55 ms**.
+- Average native frame rate of at least **20 FPS**.
+- 95% of native frames at or below **55 ms**.
 - No crash during loading and at least 15 minutes in the map, including streaming.
 - Better Windows commit headroom than milestone-15.
 - Recorded RAM and VRAM peaks during loading.
-
-**20+ FPS on high-end GPUs is the project target, not a verified result yet.**
-The RX 6600 measurement is the current public baseline.
 
 ## What Dark VIctory changes
 
@@ -95,16 +102,17 @@ cd Dark-Victory-RX6600-I714700KF-VI
 copy victory.example.toml victory.toml
 # Edit victory.toml and set game_dir, cache_dir, and data_dir for your machine.
 
-cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path-to-your-title-executable>
+cargo build --locked --profile diag -p victory --features diagnostics --target-dir target/series-s-coherence
+.\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -SettingsFile '<path-to-session-settings.xml>'
 ```
 
 The Series S performance profile defaults to Full HD borderless,
-shader warm-up, Stage 3 submission, in-place buffers and recorded buffer
-dependencies. It uses FSR 4 and frame generation when the signed AMD
-SDK 2.4 is available. Pass an external session's active settings XML with
-\`-SettingsFile\` to apply Ultra Low graphics and FSR Quality to that copy. Pass
-`-FidelityFxDir <path-to-signedbin>` to select your SDK installation.
+shader warm-up, Stage 3 submission, in-place buffers, recorded buffer
+dependencies, texture prefetch and partial texture uploads. It uses FSR 4 and
+frame generation when the signed AMD SDK 2.4 is available. Pass the session's
+settings XML under the configured `data_dir` with `-SettingsFile` to apply Ultra
+Low graphics and FSR Quality. Pass `-FidelityFxDir <path-to-signedbin>` to select your SDK
+installation.
 `-Native` selects the original path, `-NoFrameGeneration` keeps
 FidelityFX upscaling active, and `-Windowed` opens a window up to 1600×900.
 See [the FidelityFX setup](docs/fidelityfx.md).
@@ -112,7 +120,7 @@ See [the FidelityFX setup](docs/fidelityfx.md).
 For the Dark Full HD/fullscreen profile:
 
 ```powershell
-scripts\play.ps1 -Exe <path-to-your-title-executable> -Fullscreen
+.\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -Fullscreen
 ```
 
 Use `scripts\play.ps1 -Safe` when diagnosing a new problem. Ray tracing is opt-in
@@ -121,8 +129,8 @@ with `-RayTracing`; the validated Dark baseline keeps it off.
 Before the first run, shader and pipeline preparation can be done ahead of time:
 
 ```powershell
-target\diag\victory.exe shaders <path-to-shader-archives>
-target\diag\victory.exe warm --used
+.\target\series-s-coherence\diag\victory.exe shaders '<path-to-shader-archives>'
+.\target\series-s-coherence\diag\victory.exe warm --used
 ```
 
 Upstream command reference:
