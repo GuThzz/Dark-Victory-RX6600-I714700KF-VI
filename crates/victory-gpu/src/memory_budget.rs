@@ -52,11 +52,18 @@ impl Budget {
     }
 }
 
+static LAST: Mutex<Budget> = Mutex::new(Budget {
+    physical: None, commit: None, video: None, system_limited: false, local_limited: false,
+});
+
+/// Inspection leaves the admission policy and its sampling cadence alone.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn last_sample() -> Budget {
+    *LAST.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 pub(crate) fn current() -> Budget {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    static LAST: Mutex<Budget> = Mutex::new(Budget {
-        physical: None, commit: None, video: None, system_limited: false, local_limited: false,
-    });
     let now = crate::host::coarse_ms();
     let next = NEXT.load(Relaxed);
     if now >= next && NEXT.compare_exchange(next, now.saturating_add(125), Relaxed, Relaxed).is_ok() {

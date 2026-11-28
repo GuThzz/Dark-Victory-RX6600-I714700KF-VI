@@ -523,15 +523,28 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 
 /// Pipeline ownership counts, not extra memory charges.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn memory_owners() -> (u64, u64, usize, usize, u64) {
+pub(crate) fn memory_owners() -> (u64, u64, usize, usize, u64, usize, usize) {
     let (started, finished) = submissions();
-    let (retired, retired_age) = {
+    let (retired, retired_age, mut descriptor_resources) = {
         let queue = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let age = queue.front().map_or(0, |(at, _)| started.saturating_sub(*at));
-        (queue.len(), age)
+        let mut age = 0;
+        let resources: Vec<usize> = queue
+            .iter()
+            .filter_map(|(at, entry)| {
+                age = age.max(started.saturating_sub(*at));
+                match entry {
+                    Retired::Resource(resource) => Some(resource.as_raw() as usize),
+                    Retired::Any(_) => None,
+                }
+            })
+            .collect();
+        (queue.len(), age, resources)
     };
+    let descriptor_references = descriptor_resources.len();
+    descriptor_resources.sort_unstable();
+    descriptor_resources.dedup();
     let flights = line().line.len();
-    (started, finished, flights, retired, retired_age)
+    (started, finished, flights, retired, retired_age, descriptor_references, descriptor_resources.len())
 }
 
 #[cfg(feature = "diagnostics")]

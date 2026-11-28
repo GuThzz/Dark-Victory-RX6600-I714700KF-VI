@@ -86,6 +86,9 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Worker preparation time, copy-and-fence time, failed copy batches.
+#[cfg(feature = "diagnostics")]
+static WORK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn reserve(bytes: &AtomicU64, requested: u64, limit: u64) -> bool {
     bytes.fetch_update(Relaxed, Relaxed, |held| {
@@ -259,14 +262,25 @@ impl Worker {
                     jobs.push(queue.pop_front().unwrap());
                 }
             }
+            #[cfg(feature = "diagnostics")]
+            let began = std::time::Instant::now();
             let (ready, retry): (Vec<_>, Vec<_>) = jobs.into_iter()
                 .partition(|job| job.staging.prepare_indexed());
+            #[cfg(feature = "diagnostics")]
+            WORK[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             finish(retry, false);
             if ready.is_empty() {
                 continue;
             }
             value += 1;
+            #[cfg(feature = "diagnostics")]
+            let began = std::time::Instant::now();
             let copied = self.copy(&ready, value);
+            #[cfg(feature = "diagnostics")]
+            {
+                WORK[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                WORK[2].fetch_add(u64::from(copied.is_err()), Relaxed);
+            }
             if let Err(ref error) = copied {
                 tracing::warn!(%error, "uploads ahead did not run");
             }
@@ -378,8 +392,38 @@ fn finish(jobs: Vec<Arc<Job>>, success: bool) {
 }
 
 #[cfg(feature = "diagnostics")]
-pub(crate) fn counters() -> [u64; 4] {
-    [BYTES.load(Relaxed), STATS[0].load(Relaxed), STATS[3].load(Relaxed), FAILED.load(Relaxed)]
+pub(crate) struct Usage {
+    pub(crate) pending: usize,
+    pub(crate) pending_bytes: u64,
+    pub(crate) oldest_us: u64,
+    pub(crate) completed: u64,
+    pub(crate) completed_max_age_us: u64,
+    pub(crate) failed: u64,
+    pub(crate) prepare_us: u64,
+    pub(crate) copy_and_wait_us: u64,
+    pub(crate) copy_failed_batches: u64,
+    pub(crate) admission_ceiling_bytes: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn usage(budget: crate::memory_budget::Budget) -> Usage {
+    let (pending, oldest_us) = {
+        let jobs = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = jobs.iter().map(|(_, job)| job.asked).min();
+        (jobs.len(), oldest.map_or(0, |asked| asked.elapsed().as_micros() as u64))
+    };
+    Usage {
+        pending,
+        pending_bytes: BYTES.load(Relaxed),
+        oldest_us,
+        completed: STATS[0].load(Relaxed),
+        completed_max_age_us: STATS[3].load(Relaxed),
+        failed: FAILED.load(Relaxed),
+        prepare_us: WORK[0].load(Relaxed),
+        copy_and_wait_us: WORK[1].load(Relaxed),
+        copy_failed_batches: WORK[2].load(Relaxed),
+        admission_ceiling_bytes: budget.prefetch_bytes(MOST),
+    }
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -434,6 +478,10 @@ mod tests {
         let also = told.clone();
         let Some(Taken::Known(same)) = claim(texture, 0, u64::MAX) else { panic!("not known") };
         assert!(Arc::ptr_eq(&job, &same));
+        // The fixture cannot be remapped. Run the production detiling
+        // path under a blocking guard so concurrent watch tests cannot
+        // turn this readback test into a nonblocking remap retry.
+        assert!(job.staging.prepare_indexed_using(|| Some(crate::watch::title_memory_reading())));
         job.then(move || told.send(1).unwrap());
         same.then(move || also.send(2).unwrap());
         send(&job);

@@ -35,7 +35,7 @@ $native = @{
     VICTORY_FRAME_SAMPLES = '1'
     VICTORY_GPU_TIMING = $null
     VICTORY_PASS_TIMING = '0'
-    VICTORY_LOG = 'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline=info'
+    VICTORY_LOG = 'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info'
 }
 & $launcher -Binary $binary -SourceData $checkpoint -WarmShaders -Low -ReduceSceneDetail -Quiet -More $native
 ```
@@ -47,6 +47,14 @@ Record the UTC start after taking control. Keep collecting for at least six seco
 ```
 
 Retain `console.log`, `run.json`, `environment.txt`, `outcome.txt` and `memory.csv` for each run. Compare native FPS, the average of the slowest 1% of frame intervals expressed as FPS, P50, P95 and P99. Compare both the private memory and working-set trajectories after the first lap. In the candidate, `resource accounting sample` provides DXGI local/nonlocal usage and budget, commit headroom, heap sizes, churn and copy-queue counters. The process page-fault count includes soft faults. Use a process-scoped Windows hard-fault trace when separating disk-backed faults from soft faults.
+
+For telemetry-only reviews, export the resource and pipeline samples without computing FPS. Pass UTC bounds around the period of interest.
+
+```powershell
+& scripts/measure-resources.ps1 -Run $run -FromUtc $start -UntilUtc $end -OutputDirectory $report
+```
+
+The resource rows separate descriptor references waiting for retirement from unique D3D12 resources. They also separate the age of current copy-queue work from the historical maximum age of completed jobs. Indexed preparation counters separate mapping contention, missing source bytes and failed detiling. The copy worker reports cumulative preparation and copy-and-fence times. These values are summed across workers.
 
 Use the frame number and timestamp to correlate late intervals with texture activity, shader and pipeline work, and changes in memory and budget. The periodic records establish coincidence. A targeted follow-up trace establishes causality. Preserve the process exit status and any device-loss records alongside the route notes.
 

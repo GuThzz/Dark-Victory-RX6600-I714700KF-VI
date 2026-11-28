@@ -1130,21 +1130,33 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     });
 }
 
+/// Indexed failures from both descriptor preparation and the copy queue:
+/// mapping locked, unreadable source, and unsupported/failed detile.
+#[cfg(feature = "diagnostics")]
+pub(crate) static INDEXED_PREPARATION: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 impl Staging {
     /// Read an indexed upload before recording it. The buffer can come
     /// from the staging pool and is not valid until detiling succeeds.
     /// The smallest mip (or the whole packed tail) must be readable; higher
     /// mips can arrive later. A remap during the pass is retried in the queue.
     fn prepare_indexed(&self) -> bool {
+        self.prepare_indexed_using(crate::watch::title_memory_reading_now)
+    }
+
+    fn prepare_indexed_using(&self, reading: impl FnOnce() -> Option<crate::watch::Reading>) -> bool {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.hash.is_some() {
             return true;
         }
-        let Some(mapping) = crate::watch::title_memory_reading_now() else {
+        let Some(mapping) = reading() else {
+            #[cfg(feature = "diagnostics")]
+            INDEXED_PREPARATION[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         };
         let minimum = self.layout.bytes_from(self.mips - 1).min(self.read as u64) as usize;
-        with_indexed_snapshot(self.memory, self.read, minimum, mapping, |read| {
+        let result = with_indexed_snapshot(self.memory, self.read, minimum, mapping, |read| {
             if !self.detile(read, &mut last) {
                 return false;
             }
@@ -1154,8 +1166,14 @@ impl Staging {
                 if bytes == read.len() { hash } else { digest(&read[from..from + bytes]) }
             }));
             true
-        })
-        .unwrap_or(false)
+        });
+        #[cfg(feature = "diagnostics")]
+        match result {
+            None => { INDEXED_PREPARATION[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+            Some(false) => { INDEXED_PREPARATION[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+            Some(true) => {}
+        }
+        result.unwrap_or(false)
     }
 
     /// Levels on demand: what says, beside the mapping, which levels of
