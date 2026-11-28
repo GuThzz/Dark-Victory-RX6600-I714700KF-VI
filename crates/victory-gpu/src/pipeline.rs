@@ -81,6 +81,48 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[cfg(all(windows, feature = "diagnostics"))]
+static TRANSLATION_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(windows, feature = "diagnostics"))]
+static OPERATION_DROPS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(all(windows, feature = "diagnostics"))]
+#[derive(Clone, Copy)]
+pub(crate) enum Dropped {
+    Draw,
+    Dispatch,
+    Indirect,
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn count_dropped(kind: Dropped) {
+    OPERATION_DROPS[kind as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn log_completeness() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [valid, refused, preparation_us] = make::completions();
+    let (cache_hits, cache_misses) = crate::shader_cache::counts();
+    let [draws, dispatches, indirect] = OPERATION_DROPS.each_ref().map(|count| count.load(Relaxed));
+    tracing::info!(
+        target: "victory_gpu::pipeline_completeness",
+        frame = crate::frame::current(),
+        unique_shaders = KEPT[0].load(Relaxed),
+        translated = KEPT[2].load(Relaxed),
+        refused_shaders = TRANSLATION_FAILED.load(Relaxed),
+        shader_cache_hits = cache_hits, shader_cache_misses = cache_misses,
+        valid_psos = valid, refused_psos = refused, pso_prepare_us = preparation_us,
+        driver_psos_created = library::MADE.load(Relaxed),
+        driver_pso_cache_hits = library::LOADED.load(Relaxed),
+        psos_pending = making(),
+        dropped_draws_no_pipeline = draws, dropped_dispatches_no_pipeline = dispatches,
+        dropped_indirect_calls_no_pipeline = indirect,
+        "pipeline completeness sample"
+    );
+}
+
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
 /// the library's file (kept whole while the library lives) and what its
@@ -162,6 +204,10 @@ impl Shader {
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                #[cfg(feature = "diagnostics")]
+                if done.is_err() {
+                    TRANSLATION_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -512,7 +558,8 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn note_drop(this: This) {
+pub(crate) fn note_drop(this: This, kind: Dropped) {
+    count_dropped(kind);
     let why = if this.is_null() {
         Some("no pipeline set".to_owned())
     } else {

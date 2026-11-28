@@ -756,6 +756,7 @@ fn log_memory() {
             WALKING.store(false, Relaxed);
         }
     }
+    crate::pipeline::log_completeness();
     let kept = crate::pipeline::kept();
     tracing::info!(
         "memory kept beside the lines below: {} shader containers {:.0} MB, {} translations \

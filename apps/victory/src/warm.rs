@@ -67,9 +67,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         let key = keys[n].as_str();
         (!early.contains(key), Reverse(slow.get(key).copied().unwrap_or(0)), key)
     });
-    all.truncate(limit.unwrap_or(usize::MAX));
+    all.truncate(limit.unwrap_or(128));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or(cores.min(2)).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
