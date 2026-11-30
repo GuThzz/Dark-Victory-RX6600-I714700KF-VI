@@ -66,6 +66,14 @@ if ($performanceProfile) {
     $settings.VICTORY_INPLACE = '2'
     $settings.VICTORY_RECORDED_BUFFERS = '1'
     $settings.VICTORY_UAV_WRITE_PROOF = '1'
+    # Faulting stores run beside the guard through the vectored handler: A/B on this machine showed
+    # pages written down ~72% and median frame time ~3% better with a smoother tail (2026-11-30).
+    $settings.VICTORY_STORE_BESIDE = '1'
+    # VICTORY_OPEN_ONE_VIEW is a toggled default-on gate; two isolated in-run A/B on this RX 6600
+    # showed opening only the written view costs ~19-22% us/draw (the page's other views stay
+    # read-only and fault again when the title writes through them). Forcing it off - opening all
+    # the page's views, the pre-optimization path - was the faster arm both times (2026-11-30).
+    $settings.VICTORY_OPEN_ONE_VIEW = '0'
     $settings.VICTORY_UPLOAD_AHEAD = '1'
     $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS = '1'
     $settings.VICTORY_PASS_TIMING = '0'

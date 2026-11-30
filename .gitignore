@@ -76,3 +76,7 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Local rollback snapshots (.before-<change>), kept on disk but never committed
+*.before-*
+*.bak

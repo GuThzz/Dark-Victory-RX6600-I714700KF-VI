@@ -14,9 +14,9 @@ developer or publisher.
 ## Does it run?
 
 Yes, through the prologue and into the playable map. The default Series S profile
-was stable at **20–30 FPS with FidelityFX frame generation** in tested open-world
+was stable at **24–28 FPS with FidelityFX frame generation** in tested open-world
 stretches on the RX 6600 reference machine below. Those stretches rendered about
-10–15 native FPS and generated about 10–15 additional FPS.
+12–14 native FPS and generated about 12–14 additional FPS.
 
 All performance numbers here are self-reported measurements from one machine.
 They are not guarantees for other scenes, drivers, or systems.
@@ -46,6 +46,16 @@ artifacts**. Set `VICTORY_INPLACE=0` only when diagnosing the host-copy path.
 The log separates native and generated rates in
 `victory_gpu::framegen ... real_fps=... generated_fps=...` lines.
 
+The November 30, 2026 playtest promoted two faulting-path switches to the Series S
+performance profile after isolated in-run `VICTORY_AB` on this RX 6600:
+`VICTORY_STORE_BESIDE=1` (faulting stores run beside the guard through the vectored
+handler — pages written down ~72%, median frame time ~3% better, smoother tail) and
+`VICTORY_OPEN_ONE_VIEW=0` (the toggled default-on fast path opened only the written
+view and refaulted when the title wrote through the page's other views; forcing it
+off was the faster arm in two isolated A/B, ~19–22% µs/draw better). This is the
+validated stable baseline; `VICTORY_LIST_VIEWS` was left at its default (isolated A/B
+was a median-vs-tail trade, not a clean win).
+
 Frame generation requires the signed AMD FidelityFX SDK 2.4 directory: when
 calling the low-level `_play-perf-lab.ps1` launcher directly, pass
 `VICTORY_FFX_DIR` in `-More`; `scripts\play.ps1 -FidelityFxDir <path>` sets it for
@@ -55,9 +65,9 @@ produced.
 
 | Metric | Result in tested gameplay stretches |
 |---|---:|
-| Native frame rate | About 10–15 FPS |
-| Generated frame rate | About 10–15 FPS |
-| Combined frame rate | **20–30 FPS** |
+| Native frame rate | About 12–14 FPS |
+| Generated frame rate | About 12–14 FPS |
+| Combined frame rate | **24–28 FPS** |
 
 Historical milestone-15 measurements from the final map segment:
 
