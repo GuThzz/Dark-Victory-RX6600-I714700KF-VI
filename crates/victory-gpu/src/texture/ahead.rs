@@ -13,13 +13,14 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::Staging;
+use super::{IndexedPreparation, Staging};
+use std::time::Duration;
 use crate::object::This;
 use crate::resource::HostTexture;
 
@@ -30,11 +31,11 @@ const PENDING: u8 = 1;
 const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
-/// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
+/// Combined staging and snapshot bytes admitted to the workers at once.
 const MOST: u64 = 96 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
+const MAP_RETRY_LIMIT: Duration = Duration::from_millis(40);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -54,6 +55,7 @@ pub(crate) struct Job {
     charge: u64,
     observed: u64,
     completed: AtomicU8,
+    graphics_requested: AtomicBool,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
@@ -79,6 +81,8 @@ pub(crate) enum Taken {
     New(Arc<Job>),
     /// One already on its way, or that has run.
     Known(Arc<Job>),
+    /// An eligible upload can fit once the copy queue has consumed some work.
+    Deferred,
 }
 
 static QUEUE: (Mutex<VecDeque<Arc<Job>>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
@@ -89,7 +93,7 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Worker preparation time, copy-and-fence time, failed copy batches.
 #[cfg(feature = "diagnostics")]
-static WORK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static WORK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn reserve(bytes: &AtomicU64, requested: u64, limit: u64) -> bool {
     bytes.fetch_update(Relaxed, Relaxed, |held| {
@@ -117,7 +121,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    if BYTES.load(Relaxed) >= crate::memory_budget::current().prefetch_bytes(MOST)
+    if copy.ahead.load(Relaxed) != NONE
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
@@ -128,6 +132,14 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || crate::resource::alias_of(resource).is_some()
     {
         return turned_down();
+    }
+    let limit = crate::memory_budget::current().prefetch_bytes(MOST);
+    let busy = BYTES.load(Relaxed);
+    if limit == 0 {
+        return if busy == 0 { turned_down() } else { Some(Taken::Deferred) };
+    }
+    if busy >= limit {
+        return Some(Taken::Deferred);
     }
     super::PICKING.set(Some(there));
     let staging = super::staging(resource, &copy, first);
@@ -141,13 +153,18 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
     let charge = staging.bytes.saturating_add(staging.read as u64);
-    let limit = crate::memory_budget::current().prefetch_bytes(MOST);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, job)) = way.iter().find(|(serial, _)| *serial == copy.serial) {
         return Some(Taken::Known(job.clone()));
     }
-    if copy.ahead.load(Relaxed) != NONE || !reserve(&BYTES, charge, limit) {
+    if copy.ahead.load(Relaxed) != NONE || charge > limit {
         return turned_down();
+    }
+    if !reserve(&BYTES, charge, limit) {
+        // A staging table entry would be mistaken for a texture an existing
+        // graphics list had uploaded on the next pass.
+        super::unstage_unused(resource, &staging);
+        return Some(Taken::Deferred);
     }
     if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
         BYTES.fetch_sub(charge, Relaxed);
@@ -155,7 +172,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     let job = Arc::new(Job {
         staging, copy, charge, observed: there, asked: std::time::Instant::now(),
-        completed: AtomicU8::new(PENDING), then: Mutex::new(Some(Vec::new())),
+        completed: AtomicU8::new(PENDING), graphics_requested: AtomicBool::new(false), then: Mutex::new(Some(Vec::new())),
     });
     way.push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -184,7 +201,8 @@ pub(crate) fn listed(copy: &HostTexture) {
         }
     }
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    while way.iter().any(|(serial, _)| *serial == copy.serial) {
+    while let Some((_, job)) = way.iter().find(|(serial, _)| *serial == copy.serial) {
+        job.graphics_requested.store(true, Relaxed);
         way = LANDED.wait(way).unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -255,7 +273,7 @@ impl Worker {
                 let mut bytes = 0;
                 while jobs.len() < BATCH.1 {
                     let Some(next) = queue.front() else { break };
-                    let next_bytes = bytes + next.staging.read as u64;
+                    let next_bytes = bytes + next.staging.bytes;
                     if !jobs.is_empty() && next_bytes > capacity {
                         break;
                     }
@@ -265,12 +283,28 @@ impl Worker {
             }
             #[cfg(feature = "diagnostics")]
             let began = std::time::Instant::now();
-            let (ready, retry): (Vec<_>, Vec<_>) = jobs.into_iter()
-                .partition(|job| job.staging.prepare_indexed(job.observed));
+            let mut ready = Vec::new();
+            let mut failed = Vec::new();
+            let mut waiting = Vec::new();
+            let epoch = crate::watch::mapping_epoch();
+            for job in jobs {
+                match job.staging.prepare_indexed_using(job.observed, crate::watch::title_memory_reading_now) {
+                    IndexedPreparation::Ready => ready.push(job),
+                    IndexedPreparation::MappingBusy if !job.graphics_requested.load(Relaxed)
+                        && job.asked.elapsed() < MAP_RETRY_LIMIT =>
+                    {
+                        waiting.push(job);
+                    }
+                    _ => failed.push(job),
+                }
+            }
             #[cfg(feature = "diagnostics")]
             WORK[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-            finish(retry, false);
+            finish(failed, false);
+            // Do not hold the staging or queue locks while a mapping changes.
+            // A ready copy batch goes first if there is any.
             if ready.is_empty() {
+                retry_after_mapping(waiting, epoch);
                 continue;
             }
             value += 1;
@@ -286,6 +320,7 @@ impl Worker {
                 tracing::warn!(%error, "uploads ahead did not run");
             }
             finish(ready, copied.is_ok());
+            retry_after_mapping(waiting, epoch);
         }
     }
 
@@ -332,6 +367,33 @@ impl Job {
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
+}
+
+fn retry_after_mapping(mut waiting: Vec<Arc<Job>>, epoch: u64) {
+    if waiting.is_empty() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    WORK[3].fetch_add(waiting.len() as u64, Relaxed);
+    loop {
+        let expired = waiting.extract_if(.., |job| {
+            job.graphics_requested.load(Relaxed) || job.asked.elapsed() >= MAP_RETRY_LIMIT
+        }).collect::<Vec<_>>();
+        #[cfg(feature = "diagnostics")]
+        WORK[4].fetch_add(expired.len() as u64, Relaxed);
+        finish(expired, false);
+        if waiting.is_empty() {
+            return;
+        }
+        if crate::watch::wait_for_mapping(epoch, Duration::from_millis(4))
+            || crate::watch::title_memory_reading_now().is_some()
+        {
+            break;
+        }
+    }
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    queue.extend(waiting);
+    QUEUE.1.notify_one();
 }
 
 /// The jobs' copies have run.
@@ -404,6 +466,8 @@ pub(crate) struct Usage {
     pub(crate) copy_and_wait_us: u64,
     pub(crate) copy_failed_batches: u64,
     pub(crate) admission_ceiling_bytes: u64,
+    pub(crate) mapping_deferred: u64,
+    pub(crate) mapping_expired: u64,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -424,6 +488,8 @@ pub(crate) fn usage(budget: crate::memory_budget::Budget) -> Usage {
         copy_and_wait_us: WORK[1].load(Relaxed),
         copy_failed_batches: WORK[2].load(Relaxed),
         admission_ceiling_bytes: budget.prefetch_bytes(MOST),
+        mapping_deferred: WORK[3].load(Relaxed),
+        mapping_expired: WORK[4].load(Relaxed),
     }
 }
 
@@ -482,7 +548,11 @@ mod tests {
         // The fixture cannot be remapped. Run the production detiling
         // path under a blocking guard so concurrent watch tests cannot
         // turn this readback test into a nonblocking remap retry.
-        assert!(job.staging.prepare_indexed_using(job.observed, || Some(crate::watch::title_memory_reading())));
+        assert_eq!(job.staging.prepare_indexed_using(job.observed, || None), IndexedPreparation::MappingBusy);
+        assert_eq!(
+            job.staging.prepare_indexed_using(job.observed, || Some(crate::watch::title_memory_reading())),
+            IndexedPreparation::Ready,
+        );
         job.then(move || told.send(1).unwrap());
         same.then(move || also.send(2).unwrap());
         send(&job);

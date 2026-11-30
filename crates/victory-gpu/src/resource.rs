@@ -2073,7 +2073,7 @@ impl Drop for PendingTextureRelease {
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
-pub(crate) fn let_go_idle(budget: crate::memory_budget::Budget) {
+pub(crate) fn let_go_idle(budget: crate::memory_budget::Budget, paced: bool) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2114,10 +2114,29 @@ pub(crate) fn let_go_idle(budget: crate::memory_budget::Budget) {
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut retired = Vec::new();
     let all = textures();
-    // With a limit, cold copies go first, then the longest idle in each group.
+    const PART: usize = 8192;
+    const PRESSURED_PART: usize = 16384;
+    const MAX_RELEASES: u64 = 256;
+    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+    let part = if paced && !whole {
+        if pressured { PRESSURED_PART } else { PART }
+    } else if !whole && most == u64::MAX && idle_ms >= 60_000 {
+        PART
+    } else {
+        usize::MAX
+    };
+    let from = if part == usize::MAX { 0 } else { FROM.load(Relaxed) };
+    let window = all.range(from..).take(part);
+    if part != usize::MAX {
+        // Rotate even if nothing in this part could be freed.
+        FROM.store(all.range(from..).nth(part).copied().unwrap_or(0), Relaxed);
+    }
+    // Prefer cold copies, then the longest idle in each group.
     let mut by_age = Vec::new();
     if most != u64::MAX {
-        for &at in all.iter() {
+        for &at in window.clone() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
@@ -2129,30 +2148,11 @@ pub(crate) fn let_go_idle(budget: crate::memory_budget::Budget) {
         }
         by_age.sort_unstable();
     }
-    // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 8192;
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
-        0
-    } else if whole || idle_ms < 60_000 {
-        usize::MAX
-    } else {
-        PART
-    };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
+    let unsorted = if most == u64::MAX { part } else { 0 };
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, _, at)| at)) {
-        if bytes >= most {
+    for at in window.take(unsorted).copied().chain(by_age.iter().map(|&(_, _, at)| at)) {
+        if bytes >= most || (paced && !whole && went >= MAX_RELEASES) {
             break;
-        }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).

@@ -2679,7 +2679,26 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(Option<std::sync::RwLockWriteGuard<'static, ()>>);
+
+static MAPPING_EVENT: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static MAPPING_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Epoch of the last completed transaction. A new mapping may begin immediately.
+pub(crate) fn mapping_epoch() -> u64 {
+    changes() / 2
+}
+
+/// Wait only on an upload worker, outside any mapping or staging guard.
+pub(crate) fn wait_for_mapping(epoch: u64, timeout: std::time::Duration) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let guard = MAPPING_EVENT.0.lock().unwrap_or_else(|e| e.into_inner());
+    MAPPING_WAITERS.fetch_add(1, SeqCst);
+    drop(MAPPING_EVENT.1.wait_timeout_while(guard, timeout, |_| mapping_epoch() == epoch)
+        .unwrap_or_else(|e| e.into_inner()));
+    MAPPING_WAITERS.fetch_sub(1, SeqCst);
+    mapping_epoch() != epoch
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -2687,7 +2706,13 @@ impl Drop for Remapping {
         if CHANGING.replace((false, false)).1 {
             guards().changing.clear();
         }
-        CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering::SeqCst;
+        CHANGES.fetch_add(1, SeqCst);
+        drop(self.0.take());
+        if MAPPING_WAITERS.load(SeqCst) > 0 {
+            let _guard = MAPPING_EVENT.0.lock().unwrap_or_else(|e| e.into_inner());
+            MAPPING_EVENT.1.notify_all();
+        }
     }
 }
 
@@ -2839,7 +2864,7 @@ pub fn title_memory_remapping() -> Remapping {
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
-    Remapping(changing)
+    Remapping(Some(changing))
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
@@ -4407,6 +4432,23 @@ mod mapping_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn a_waiting_upload_is_notified_after_the_remap_unlocks() {
+        let change = title_memory_remapping();
+        let epoch = super::mapping_epoch();
+        let (send, receive) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let changed = super::wait_for_mapping(epoch, Duration::from_secs(2));
+                let _readable = title_memory_reading();
+                send.send(changed).unwrap();
+            });
+            assert!(receive.recv_timeout(Duration::from_millis(10)).is_err());
+            drop(change);
+            assert_eq!(receive.recv_timeout(Duration::from_secs(1)), Ok(true));
+        });
+    }
 
     /// A change of mapping waits for a read in place that is under way, and
     /// a read in place waits for a change of mapping.

@@ -952,6 +952,7 @@ fn log_memory() {
             ahead_prepare_us = ahead.prepare_us, ahead_copy_and_wait_us = ahead.copy_and_wait_us,
             ahead_copy_failed_batches = ahead.copy_failed_batches,
             ahead_admission_ceiling_bytes = ahead.admission_ceiling_bytes,
+            ahead_mapping_deferred = ahead.mapping_deferred, ahead_mapping_expired = ahead.mapping_expired,
             accounting_collect_us = accounting_started.elapsed().as_micros() as u64,
             "resource accounting sample"
         );

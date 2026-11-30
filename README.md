@@ -116,15 +116,17 @@ cd Dark-Victory-RX6600-I714700KF-VI
 copy victory.example.toml victory.toml
 # Edit victory.toml and set game_dir, cache_dir, and data_dir for your machine.
 
-cargo build --locked --profile diag -p victory --features diagnostics --target-dir target/series-s-coherence
+cargo build --locked --profile diag -p victory --features diagnostics --target-dir target/fg-paced
 .\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -SettingsFile '<path-to-session-settings.xml>'
 ```
 
 The Series S performance profile defaults to Full HD borderless,
 shader warm-up, Stage 3 submission, **in-place title buffers
 (`VICTORY_INPLACE=2` by default)**, recorded buffer dependencies, texture prefetch
-and partial texture uploads. It uses FSR 4 and frame generation when the signed
-AMD SDK 2.4 is available. Pass the session's settings XML under the configured
+and partial texture uploads. This is the tested pacing and streaming baseline
+from November 29, 2026. It leaves GPU keep-awake off and requests FSR 4 with 2×
+frame generation when the signed AMD SDK 2.4 is available. Pass the session's
+settings XML under the configured
 `data_dir` with `-SettingsFile` to apply Ultra Low graphics and FSR Quality. Pass
 `-FidelityFxDir <path-to-signedbin>` to select your SDK installation.
 `-Native` selects the original path, `-NoFrameGeneration` keeps
@@ -143,8 +145,8 @@ with `-RayTracing`; the validated Dark baseline keeps it off.
 Before the first run, shader and pipeline preparation can be done ahead of time:
 
 ```powershell
-.\target\series-s-coherence\diag\victory.exe shaders '<path-to-shader-archives>'
-.\target\series-s-coherence\diag\victory.exe warm --used
+.\target\fg-paced\diag\victory.exe shaders '<path-to-shader-archives>'
+.\target\fg-paced\diag\victory.exe warm --used
 ```
 
 Upstream command reference:

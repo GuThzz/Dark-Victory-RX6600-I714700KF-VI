@@ -2,7 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Build        diag or release; Series S uses the validated target directory when present
+# -Build        diag or release; Series S prefers the validated target/fg-paced build
 # -Fullscreen   request DXGI exclusive fullscreen
 # -Windowed     use a decorated window up to 1600x900
 # -Native       use the original presentation and upscaling path
@@ -59,6 +59,8 @@ if ($Safe) {
 if ($Fullscreen) { $settings.VICTORY_FULLSCREEN = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($performanceProfile) {
+    $settings.VICTORY_CARD_AWAKE = '0'
+    $settings.VICTORY_FRAMEGEN_MULTIPLIER = '2'
     $settings.VICTORY_LATE_WAIT = '3'
     $settings.VICTORY_ASYNC_PRESENT_COPY = '1'
     $settings.VICTORY_INPLACE = '2'
@@ -70,7 +72,7 @@ if ($performanceProfile) {
     $settings.VICTORY_FRAME_SAMPLES = '0'
     $settings.VICTORY_PIPELINE_BOOK = '0'
     $settings.VICTORY_MEMORY_MAP = '0'
-    $settings.VICTORY_LOG = 'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info'
+    $settings.VICTORY_LOG = 'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info,victory_gpu::ffx=info'
     $settings.VICTORY_CARD_BUFFERS_MB = '768'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'
     $settings.VICTORY_CARD_SMALL_MB = '256'
@@ -110,6 +112,8 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 $validatedBuild = Join-Path $PSScriptRoot "..\target\series-s-coherence\$Build\victory.exe"
+$pacedBuild = Join-Path $PSScriptRoot "..\target\fg-paced\$Build\victory.exe"
+if ($performanceProfile -and (Test-Path -LiteralPath $pacedBuild -PathType Leaf)) { $validatedBuild = $pacedBuild }
 if (($performanceProfile -or !(Test-Path -LiteralPath $victory -PathType Leaf)) -and
     (Test-Path -LiteralPath $validatedBuild -PathType Leaf)) {
     $victory = $validatedBuild
@@ -123,6 +127,8 @@ if ($PrepareOnly) {
         upscaler = $settings.VICTORY_FFX_UPSCALER
         sdk = $settings.VICTORY_FFX_DIR
         frame_generation = $settings.VICTORY_FRAMEGEN -eq '1'
+        frame_generation_multiplier_requested = $(if ($settings.VICTORY_FRAMEGEN -eq '1') { if ($settings.VICTORY_FRAMEGEN_MULTIPLIER -eq '3') { 3 } else { 2 } })
+        card_awake = $settings.VICTORY_CARD_AWAKE
         warm_shaders = [bool]$WarmShaders
         display_mode = $settings.VICTORY_DISPLAY_MODE
         window_max = $settings.VICTORY_WINDOW_MAX

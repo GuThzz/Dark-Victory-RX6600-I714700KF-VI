@@ -362,7 +362,7 @@ pub(crate) fn submitted(inputs: Inputs) {
     *SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs);
 }
 
-fn take_inputs() -> Option<Inputs> {
+pub(crate) fn take_inputs() -> Option<Inputs> {
     SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 

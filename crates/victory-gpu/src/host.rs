@@ -6,7 +6,7 @@
 //! overlap them with per-submission fences once more than clears run.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -424,24 +424,20 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
-    // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
-    crate::inplace::tick();
+/// Reclaims idle host objects. With Stage 3, one part runs at a time and
+/// resources that might still be used go through submission retirement.
+fn sweep(paced: bool) {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static PART: AtomicU64 = AtomicU64::new(0);
     let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
+    let next = NEXT.load(Ordering::Relaxed);
+    let interval = if paced { 125 } else { 1000 };
+    if now < next
+        || NEXT.compare_exchange(next, now + interval, Ordering::Relaxed, Ordering::Relaxed).is_err()
     {
         return;
     }
@@ -449,16 +445,39 @@ fn sweep() {
     crate::book::check();
     let budget = crate::memory_budget::current();
     let headroom = budget.system_headroom();
-    let video_memory = budget.video;
-    crate::pool::room(budget, now);
-    gpu_upload::trim(video_memory, headroom);
-    crate::shadow::trim_snapshots(headroom);
-    send::trim_spare(headroom);
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle(headroom);
-    crate::texture::trim_read_scratch(headroom);
-    crate::texture::let_go_idle(headroom);
-    crate::resource::let_go_idle(budget);
+    let part = paced.then(|| PART.fetch_add(1, Ordering::Relaxed) % 8);
+    let includes = |step| part.is_none_or(|part| part == step);
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    if includes(0) {
+        crate::pool::room(budget);
+    }
+    if includes(1) {
+        gpu_upload::trim(budget.video, headroom);
+        send::trim_spare(headroom);
+    }
+    if includes(2) {
+        crate::shadow::trim_snapshots(headroom);
+    }
+    if includes(3) {
+        crate::pipeline::trim_library();
+    }
+    if includes(4) {
+        crate::shadow::let_go_idle(headroom);
+    }
+    if includes(5) {
+        crate::texture::trim_read_scratch(headroom);
+    }
+    if includes(6) {
+        crate::texture::let_go_idle(headroom);
+    }
+    if includes(7) {
+        crate::resource::let_go_idle(budget, paced);
+    }
+    #[cfg(feature = "diagnostics")]
+    if paced && began.elapsed() >= std::time::Duration::from_millis(8) {
+        tracing::info!(?part, elapsed_us = began.elapsed().as_micros() as u64, "slow incremental memory maintenance");
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -3039,9 +3058,8 @@ fn late_exact() -> bool {
 ///
 /// What is left out with it: the look whether the presented frame is black
 /// (diagnostics; it reads the frame back at once). A frame that is saved
-/// or listed is presented the old way. Once every second and a half a
-/// submission settles the flights all the same, for the sweep that lets
-/// idle host objects go (it needs nothing in the air).
+/// or listed is presented the old way. Incremental maintenance reclaims
+/// idle host objects without draining flights.
 pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
@@ -6240,10 +6258,15 @@ impl Host {
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
+        self.execute_own_fence(list).0
+    }
+
+    fn execute_own_fence(&self, list: &HostList) -> (u64, u64) {
         late_threads();
         let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
-            return 0;
+            return (0, 0);
         };
+        let fence = *submitted;
         let number = sent.number;
         {
             let mut line = line();
@@ -6276,8 +6299,7 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
-        drop(submitted);
-        number
+        (number, fence)
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -6549,26 +6571,15 @@ impl Host {
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
         stage.next("submit: the sweep");
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
+            crate::inplace::tick();
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
-                upcheck::at_rest(self);
-            }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
+        let paced_sweep = late_free_present();
+        if !behind || paced_sweep {
+            sweep(paced_sweep);
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
@@ -9859,6 +9870,8 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+mod multi;
+
 const BUFFERS: u32 = 2;
 
 #[repr(C)]
@@ -9867,6 +9880,9 @@ struct TearingSupport {
 }
 
 struct Presenter {
+    multi: Option<multi::Interpolator>,
+    present_queue: Option<ID3D12CommandQueue>,
+    buffer_count: u32,
     framegen: Option<crate::framegen::Presentation>,
     framegen_plane: Option<crate::compose::Composer>,
     framegen_ui: Option<ID3D12Resource>,
@@ -10390,10 +10406,13 @@ impl Host {
             if let Some(fg) = &mut p.framegen {
                 fg.disable(&p.swap_chain);
             }
+            if let Some(fg) = &mut p.multi {
+                fg.detach();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, p.swap_flags())
+                    .ResizeBuffers(p.buffer_count, width, height, format, p.swap_flags())
             };
             match resized {
                 Ok(()) => {
@@ -10432,19 +10451,37 @@ impl Host {
             }
         }
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
+        #[cfg(feature = "diagnostics")]
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        #[cfg(not(feature = "diagnostics"))]
+        let read_now = false;
+        let scene = multi::Scene { color: texture, state, overlay: planes.map(|(over, state, _, format)| (over, state, format)) };
+        let multi_inputs = p.multi.as_ref().and_then(|_| crate::framegen::take_inputs())
+            .filter(|_| !read_now && (overlay.is_none() || planes.is_some()));
+        let mut output = if let Some((fg, queue)) = p.multi.as_mut().zip(p.present_queue.as_ref()) {
+            if let Err(error) = fg.attach(self, queue, &p.swap_chain, [width, height], format) {
+                tracing::warn!(%error, "paced frame generation could not attach to the swap chain");
+                return None;
+            }
+            let mut output = fg.output()?;
+            if let Some(input) = &multi_inputs {
+                fg.interpolate(self, &mut output, &scene, input, frame);
+            }
+            Some(output)
+        } else {
+            None
+        };
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
+            let back = if let Some(output) = &output {
+                output.native().clone()
+            } else {
+                let index = p.swap_chain.GetCurrentBackBufferIndex();
+                p.swap_chain.GetBuffer::<ID3D12Resource>(index).ok()?
             };
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
-            #[cfg(not(feature = "diagnostics"))]
-            let read_now = false;
             let slot = if (late_free_present() || async_present_copy()) && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -10462,6 +10499,15 @@ impl Host {
             };
             copy.reset();
             copy.keep(texture);
+            if output.is_some() {
+                copy.keep(&back);
+            }
+            if let Some(fg) = &mut p.multi
+                && let Err(error) = fg.remember(self, copy, &scene, frame, multi_inputs.as_ref())
+            {
+                fg.invalidate();
+                tracing::warn!(%error, "3x frame generation could not retain the previous image");
+            }
             let list = &copy.list;
             let separate_ui = p.framegen.as_ref().is_some_and(|fg| {
                 if planes.is_some() {
@@ -10622,15 +10668,15 @@ impl Host {
                 fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame)
             );
             copy.close();
-            let flown = match slot {
+            let (flown, rendered) = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
-                    p.ahead[i].1 = flown;
-                    flown
+                    let result = self.execute_own_fence(copy);
+                    p.ahead[i].1 = result.0;
+                    result
                 }
                 None => {
                     self.execute(&[copy]);
-                    0
+                    (0, 0)
                 }
             };
             #[cfg(feature = "diagnostics")]
@@ -10646,19 +10692,23 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let flags = if p.tearing && !p.fullscreen_requested && p.framegen.is_none() {
-                DXGI_PRESENT_ALLOW_TEARING
+            if let Some(output) = output.take() {
+                output.publish(rendered);
             } else {
-                DXGI_PRESENT(0)
-            };
-            let begin = generated.then(std::time::Instant::now);
-            let presented = p.swap_chain.Present(u32::from(generated), flags);
-            if generated && let Some(fg) = &mut p.framegen {
-                if presented.is_ok() {
-                    fg.presented(&p.swap_chain, frame, begin.map_or(0, |at| at.elapsed().as_micros() as u64));
+                let flags = if p.tearing && !p.fullscreen_requested && p.framegen.is_none() {
+                    DXGI_PRESENT_ALLOW_TEARING
                 } else {
-                    tracing::warn!(?presented, frame, "FidelityFX present failed");
-                    fg.disable(&p.swap_chain);
+                    DXGI_PRESENT(0)
+                };
+                let begin = generated.then(std::time::Instant::now);
+                let presented = p.swap_chain.Present(u32::from(generated), flags);
+                if generated && let Some(fg) = &mut p.framegen {
+                    if presented.is_ok() {
+                        fg.presented(&p.swap_chain, frame, begin.map_or(0, |at| at.elapsed().as_micros() as u64));
+                    } else {
+                        tracing::warn!(?presented, frame, "FidelityFX present failed");
+                        fg.disable(&p.swap_chain);
+                    }
                 }
             }
             showing.next("the frame meter");
@@ -10702,6 +10752,22 @@ impl Host {
                     Some(support.allow.as_bool())
                 })
                 .unwrap_or(false);
+            let allow_fg = !crate::switch::on("VICTORY_FULLSCREEN") && crate::ffx::framegen_enabled();
+            let (multi, present_queue) = if allow_fg && multi::requested() && late_free_present() {
+                match multi::Interpolator::new(self, format).and_then(|fg| {
+                    let queue = self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })?;
+                    Ok((fg, queue))
+                }) {
+                    Ok((generator, queue)) => (Some(generator), Some(queue)),
+                    Err(error) => {
+                        tracing::warn!(%error, "3x frame generation init failed; using FidelityFX");
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            let buffer_count = if multi.is_some() { multi::BUFFERS } else { BUFFERS };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10711,23 +10777,26 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffer_count,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
                 ..Default::default()
             };
-            let proxy = (!crate::switch::on("VICTORY_FULLSCREEN") && crate::ffx::framegen_enabled())
+            let proxy = (allow_fg && multi.is_none())
                 .then(|| crate::framegen::Presentation::create(&factory, &self.queue, hwnd, &desc))
                 .flatten();
             let (swap_chain, framegen) = match proxy {
                 Some((chain, fg)) => (chain, Some(fg)),
-                None => (factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?, None),
+                None => (factory.CreateSwapChainForHwnd(present_queue.as_ref().unwrap_or(&self.queue), hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?, None),
             };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, tearing, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                multi,
+                present_queue,
+                buffer_count,
                 framegen,
                 framegen_plane: None,
                 framegen_ui: None,

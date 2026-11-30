@@ -8,7 +8,10 @@ or set `VICTORY_FFX_DIR` before running the launcher.
 `-Upscaler auto` to let the SDK select the provider.
 `-NoFrameGeneration` keeps upscaling active. `-Native` restores the
 original path. `-Fullscreen` uses exclusive presentation with
-interpolation disabled. Shader warm-up is enabled by default.
+interpolation disabled. Shader warm-up is enabled by default. The Series S
+performance profile uses the AMD swap chain with 2× generation and GPU keep-awake
+disabled. The separate presenter is available for experiments by passing
+`-More @{VICTORY_FRAMEGEN_MULTIPLIER='3'}`.
 
 The local `_play-fidelityfx.ps1` profile also supports
 `-FrameGeneration:$false` for native frame-rate comparisons.
@@ -23,7 +26,8 @@ external dependencies distributed under AMD's SDK terms.
 
 For comparisons, keep the save, route, output resolution and game
 settings constant. The host frame meter counts application frames.
-The FidelityFX log distinguishes application frames from successful
-interpolation callback output. CPU time in Present measures API
-blocking. It does not measure input-to-display latency. Use an external
-display or latency capture for that metric.
+The FidelityFX log reports application frames supplied to frame generation and
+successful interpolation callback output. These counts describe the inputs and
+outputs of the generator. Use presentation tracing to measure the rate of
+display changes over the same interval. CPU time in Present measures API
+blocking. Use a dedicated latency capture for input-to-display latency.

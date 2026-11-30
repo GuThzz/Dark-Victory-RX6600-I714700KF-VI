@@ -1146,25 +1146,36 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
 pub(crate) static INDEXED_PREPARATION: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+#[derive(Debug, PartialEq, Eq)]
+enum IndexedPreparation {
+    Ready,
+    MappingBusy,
+    SourceUnavailable,
+}
+
 impl Staging {
     /// Read an indexed upload before recording it. The buffer can come
     /// from the staging pool and is not valid until detiling succeeds.
     /// The smallest mip (or the whole packed tail) must be readable; higher
     /// mips can arrive later. A remap during the pass is retried in the queue.
     fn prepare_indexed(&self, observed: u64) -> bool {
-        self.prepare_indexed_using(observed, crate::watch::title_memory_reading_now)
+        self.prepare_indexed_using(observed, crate::watch::title_memory_reading_now) == IndexedPreparation::Ready
     }
 
-    fn prepare_indexed_using(&self, observed: u64, reading: impl FnOnce() -> Option<crate::watch::Reading>) -> bool {
+    fn prepare_indexed_using(
+        &self,
+        observed: u64,
+        reading: impl FnOnce() -> Option<crate::watch::Reading>,
+    ) -> IndexedPreparation {
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let observed = if observed == u64::MAX { 0 } else { observed.min(self.read as u64) };
         if last.hash.is_some() && last.indexed_coverage >= observed {
-            return true;
+            return IndexedPreparation::Ready;
         }
         let Some(mapping) = reading() else {
             #[cfg(feature = "diagnostics")]
             INDEXED_PREPARATION[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return false;
+            return IndexedPreparation::MappingBusy;
         };
         let minimum = self.layout.bytes_from(self.mips - 1).min(self.read as u64) as usize;
         let result = with_indexed_snapshot(self.memory, self.read, minimum, observed, mapping, |read, coverage| {
@@ -1185,7 +1196,7 @@ impl Staging {
             Some(false) => { INDEXED_PREPARATION[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
             Some(true) => {}
         }
-        result.unwrap_or(false)
+        if result == Some(true) { IndexedPreparation::Ready } else { IndexedPreparation::SourceUnavailable }
     }
 
     /// Levels on demand: what says, beside the mapping, which levels of
@@ -1637,6 +1648,17 @@ pub(crate) fn unstage(resource: This) {
     }
 }
 
+/// Discard speculative staging only if no recording list or worker took it.
+fn unstage_unused(resource: This, staging: &Arc<Staging>) {
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = resource as usize;
+    if let Some(map) = map.as_mut()
+        && map.get(&key).is_some_and(|found| Arc::ptr_eq(found, staging) && Arc::strong_count(found) == 2)
+    {
+        map.remove(&key);
+    }
+}
+
 /// Where a staged title texture's memory is and the fingerprint of its snapshot.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64, Option<u64>)> {
     let staging = {
@@ -1645,7 +1667,8 @@ pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64, Option<u64>)> {
     };
     let (at, len) = staging.memory();
     let print = if staging.once.load(std::sync::atomic::Ordering::Relaxed) {
-        staging.last.lock().unwrap_or_else(|e| e.into_inner()).indexed_fingerprint
+        // A copy worker may be detiling now. Do not block recording on it.
+        staging.last.try_lock().ok().and_then(|last| last.indexed_fingerprint)
     } else {
         None
     };

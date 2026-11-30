@@ -134,7 +134,45 @@ thread_local! {
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
-    static PASS_BUDGET: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+    static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Charge ordinary indexed texture work against one CPU budget per frame,
+/// including the early pass and the time spent scanning and invalidating slots.
+/// Competing speculative passes resume next time instead of blocking recording.
+struct TexturePassTime {
+    frame: std::sync::MutexGuard<'static, (u64, std::time::Duration)>,
+    began: std::time::Instant,
+}
+
+impl TexturePassTime {
+    fn start(frame: u64, began: std::time::Instant) -> Option<Self> {
+        use std::sync::TryLockError;
+        static TIME: std::sync::Mutex<(u64, std::time::Duration)> =
+            std::sync::Mutex::new((0, std::time::Duration::ZERO));
+        let mut time = match TIME.try_lock() {
+            Ok(time) => time,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        if time.0 > frame {
+            return None;
+        }
+        if time.0 != frame {
+            *time = (frame, std::time::Duration::ZERO);
+        }
+        Some(Self { frame: time, began })
+    }
+
+    fn remaining(&self, allowance: std::time::Duration) -> std::time::Duration {
+        allowance.saturating_sub(self.frame.1)
+    }
+}
+
+impl Drop for TexturePassTime {
+    fn drop(&mut self) {
+        self.frame.1 += self.began.elapsed();
+    }
 }
 
 /// The milliseconds of every frame the pass that uploads textures picked
@@ -2208,7 +2246,7 @@ impl State {
             );
         }
         let began = std::time::Instant::now();
-        PASS_BUDGET.set(Some(budget));
+        PASS_BUDGET.set(Some((budget.0, budget.1, bake)));
         crate::texture::BAKING.set(bake && bake_exact());
         self.heap_textures(list, heap, host);
         crate::texture::BAKING.set(false);
@@ -2331,6 +2369,26 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
+        let began = std::time::Instant::now();
+        let override_budget = PASS_BUDGET.get();
+        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let allowance = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
+        }));
+        let normal_pass = if override_budget.is_some_and(|(_, _, bake)| bake) {
+            None
+        } else {
+            let Some(pass) = TexturePassTime::start(frame, began) else { return };
+            if pass.remaining(allowance).is_zero() {
+                return;
+            }
+            Some(pass)
+        };
+        let (span, override_bytes) = match override_budget {
+            Some((ms, bytes, _)) => (std::time::Duration::from_millis(ms), Some(bytes)),
+            None => (allowance, None),
+        };
+        let span = normal_pass.as_ref().map_or(span, |pass| span.min(pass.remaining(allowance)));
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
         }
@@ -2415,30 +2473,15 @@ impl State {
             user_data: 0,
             slot: 0,
         };
-        // Also within a time per pass: the pass runs on a thread that
-        // records the frame, and making and staging 192 MB of textures took
-        // 1.6-2.2 s of each of the world's first twenty frames (run 20).
-        // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // A backlog can admit more bytes to the copy workers, within the
+        // same CPU time budget. Bakes retain their own synchronous allowance.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
-        // A run made early (`State::early_textures`) has a budget of its
-        // own: its bytes on top of what the frame has spent so far.
-        // (Not `most`: that is the longest wait between looks, used below.)
-        let (span, bytes_at_most) = match PASS_BUDGET.get() {
-            Some((ms, bytes)) => {
-                (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
-            }
-            None => (span, per_frame),
+        let bytes_at_most = match override_bytes {
+            Some(bytes) => SPENT.load(Ordering::Relaxed).saturating_add(bytes),
+            None if catchup && on_time >= 1024 => per_frame.saturating_mul(3),
+            None => per_frame,
         };
-        let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         // A large texture can need a new staging block while smaller ones
         // still fit existing blocks. Limit the extra search on a full pool.
@@ -2673,12 +2716,13 @@ impl State {
             // its own, and the slot shows it as soon as that has run.
             crate::texture::STAGING_DEFERRED.set(false);
             crate::texture::SOURCE_DEFERRED.set(false);
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            use crate::texture::ahead::Taken;
+            let ahead = if (late || shows_other) && !tabled && texture.is_some_and(crate::pool::fresh) {
                 crate::texture::ahead::take(resource, first, there.unwrap_or(u64::MAX))
             } else {
                 None
             };
-            if crate::texture::STAGING_DEFERRED.replace(false) {
+            if crate::texture::STAGING_DEFERRED.replace(false) || matches!(ahead, Some(Taken::Deferred)) {
                 deferred_uploads.push((index, write));
                 served = false;
                 if baking || deferred_uploads.len() >= MAX_DEFERRED_UPLOADS {
@@ -2686,13 +2730,11 @@ impl State {
                 }
                 continue;
             }
-            if let Some(ahead) = &ahead {
-                use crate::texture::ahead::Taken;
-                let (Taken::New(job) | Taken::Known(job)) = ahead;
+            if let Some(Taken::New(job) | Taken::Known(job)) = &ahead {
                 if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                    host.texture_slot_show_ahead(job, index, handle, shows_other);
                 }
-                if let Taken::New(job) = ahead {
+                if matches!(ahead, Some(Taken::New(_))) {
                     crate::texture::ahead::send(job);
                 }
             }
@@ -2731,7 +2773,7 @@ impl State {
                     "texture publication: slot, first mip, backing still the one detiled, upload submission"
                 );
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            if shows_other && ahead.is_none() && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
             }
             if late && let Some(handle) = heap.handle(index) {

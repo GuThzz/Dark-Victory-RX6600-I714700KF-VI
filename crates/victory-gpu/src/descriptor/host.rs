@@ -2349,14 +2349,20 @@ impl HostHeap {
         true
     }
 
-    /// [`HostHeap::texture_slot_show_after`] of a texture whose upload `job`
-    /// makes: shown when that has run.
-    pub(crate) fn texture_slot_show_ahead(&self, job: &crate::texture::ahead::Job, index: u32, handle: u64) {
-        if !self.show_later(index, handle) {
+    /// Publish after the copy fence. A compatible mip view remains visible
+    /// while an independent copy of the new view is being filled.
+    pub(crate) fn texture_slot_show_ahead(
+        &self,
+        job: &crate::texture::ahead::Job,
+        index: u32,
+        handle: u64,
+        keep_mips: bool,
+    ) {
+        if !keep_mips && !self.show_later(index, handle) {
             return;
         }
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
-        let late = Some(crate::frame::current());
+        let late = (!keep_mips).then(crate::frame::current);
         job.then(move || {
             let flip = Flip { after: 0, heap, index, handle, key, late };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
