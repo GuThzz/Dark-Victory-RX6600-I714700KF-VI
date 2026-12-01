@@ -2703,8 +2703,7 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 /// a piece hashed when it need not be, or not hashed when it should, costs
 /// a fetch that finds nothing and loses no shader write.
 fn rehash_runs() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    crate::asked!("VICTORY_CARD_REHASH_RUNS")
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -3147,6 +3146,28 @@ fn relay_copy() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
 }
 
+/// Whether what a fetch on the copy queue brings is looked at before it is
+/// merged ([`torn`]): on that queue the fetch runs beside later
+/// submissions, so a piece can come down as a later flight was writing it.
+/// Those bytes from in between went into title memory and the copy's CPU
+/// side, and the compare does not flag them: a piece a later flight cleared
+/// and filled again with the same ends as it began. The title then uploads
+/// what the CPU's side holds, and the frame shows a skin that is neither
+/// what the title wrote nor what the flight ended with — which is what a
+/// character's textures are made of. So the fetch says what came down is
+/// trusted only when its hash is the flight's, and a piece that is not is
+/// fetched again by the next flight that may write it.
+///
+/// On with [`relay_copy`], because the alternative is a silent correctness
+/// loss; `VICTORY_FETCH_CHECK=0` turns the look off to measure what it
+/// costs (pieces come down whole and the merge takes the flight's bytes as
+/// they were before). Nothing to look at when the fetch shares the drawing
+/// queue: there it runs behind whatever was sent meanwhile by itself.
+fn fetch_checked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| relay_copy() && !torn::off())
+}
+
 /// Told when something joins [`LINE`], for the thread that lands flights
 /// ([`relay`]); [`LINE_MOVED`] stays the word for the thread that looks at
 /// what queues hold.
@@ -3261,9 +3282,28 @@ mod relay_tests {
 /// all at once ran the slots out before (run 45).
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
+    let base = *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
-    })
+    });
+    // `VICTORY_LATE_DEEP=1`: keep twice as many host lists in the air before
+    // the submitting thread waits for a settle. A shallower cap stalled that
+    // thread twice a frame for ~92-103 ms while the card stood idle; deeper
+    // flight keeps the CPU preparing ahead while the card runs (the relay's
+    // whole point). It holds more descriptor slots and upload memory (the
+    // PC's, not the card's), so it is the card that gains room, not loses it.
+    //
+    // What it pays with, measured (run anomaly-late-deep-20261130-224628, 15 s
+    // phases): textures re-uploaded because they changed with nothing to tell
+    // of it went from 6 in the off phases to 43 in the on ones. Every list
+    // added to the air is another frame's worth of title memory the shaders of
+    // a flight may still read after the title rewrote it — the assumption
+    // [`late`] makes, paid for in skin that is a frame old. Deepening is a
+    // trade of texture freshness for milliseconds, not a free win.
+    #[cfg(feature = "diagnostics")]
+    if crate::asked!("VICTORY_LATE_DEEP") {
+        return base.max(512);
+    }
+    base
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
@@ -4552,7 +4592,7 @@ fn late_line(frames: f64) {
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
             tracing::info!(
-                "fetched pieces checked per frame (VICTORY_FETCH_CHECK): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again",
+                "fetched pieces checked per frame (on with VICTORY_RELAY_COPY, VICTORY_FETCH_CHECK=0 to measure what the look                 costs): {:.1}, of which {:.2} were not what their flight ended                  with (caught while a later flight was at them, or title bytes went up meanwhile); {:.2} were found whole when                  fetched again",
                 t[0],
                 t[1],
                 t[2],
@@ -4681,8 +4721,7 @@ mod late_tests {
 /// zeros for what cannot be read, as a single copy does), where before
 /// only the copy that held it did.
 fn join_copies() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES").is_some_and(|v| v == "1"))
+    crate::asked!("VICTORY_JOIN_COPIES")
 }
 
 /// Since the last frame-rate line: title buffer copies recorded, and those
@@ -5657,8 +5696,8 @@ impl Host {
             *fetch = self.make_relay_fetch();
         }
         // On the copy queue a later flight may be at a piece while it is
-        // fetched: the pieces come down whole, to be hashed.
-        let check = (torn::on() && fetch.as_ref().is_some_and(|f| f.queue.is_some()))
+        // fetched: the pieces come down whole, to be hashed (`fetch_checked`).
+        let check = (fetch_checked() && fetch.as_ref().is_some_and(|f| f.queue.is_some()))
             .then(|| torn::Check::new(plans.iter().map(|p| p.0), differs.unwrap_or_default(), &mut pieces));
         if let Some(check) = &check {
             total = check.total;
@@ -10124,6 +10163,39 @@ impl Meter {
                     "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
                      is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
                      hold still (the runtime remapping it); the rest is reading, hashing and detiling"
+                );
+            }
+            let span = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| crate::texture::SPANS[i].swap(0, Ordering::Relaxed));
+            if span[3] + span[4] != 0 {
+                let mib = |bytes: u64| bytes as f64 / 1_048_576.0 / frames as f64;
+                let per = |n: u64| n as f64 / frames;
+                tracing::info!(
+                    "texture refreshes of write-watched memory per frame (VICTORY_TEXTURE_DIRTY_SPANS=1): {:.1} asking which levels, \
+                     {:.1} read only those ({:.1} MB read, {:.1} MB not read); of the ones that read whole, {:.1} the staging buffer \
+                     was never read whole or is due to be, {:.1} the texture has no levels to read apart, {:.1} the writes covered \
+                     most of it",
+                    per(span[3]),
+                    per(span[0]),
+                    mib(span[1]),
+                    mib(span[2]),
+                    per(span[6]),
+                    per(span[4]),
+                    per(span[7])
+                );
+            }
+            let quiet = [0, 1, 2, 3, 4, 5].map(|i| crate::texture::QUIET[i].swap(0, Ordering::Relaxed));
+            if quiet[0] + quiet[1] != 0 {
+                let per = |n: u64| n as f64 / frames;
+                tracing::info!(
+                    "guarded texture refreshes per frame (VICTORY_TEXTURE_QUIET=1): {:.1} stood off from asking the write watch, \
+                     {:.1} asked, of them {:.1} finding a write and {:.1} none; the stand-off granted {:.1} frames on average, \
+                     {:.0} at the most",
+                    per(quiet[0]),
+                    per(quiet[1]),
+                    per(quiet[2]),
+                    per(quiet[3]),
+                    quiet[4] as f64 / quiet[3].max(1) as f64,
+                    quiet[5] as f64
                 );
             }
             let [through, left, filled, short] =

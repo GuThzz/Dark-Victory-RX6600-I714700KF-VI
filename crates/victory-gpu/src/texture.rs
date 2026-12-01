@@ -113,6 +113,21 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// The staging buffer holds what a read of the texture's memory whole
+    /// put in it: a refresh may then read only the levels written to
+    /// ([`dirty_spans`]). Zeros and levels the title has not streamed are
+    /// staging bytes all the same; what makes this false is a buffer that
+    /// was never read whole, or read whole and then found undetilable.
+    full: bool,
+    /// Refreshes of a write-watched texture since the last read whole: one
+    /// in `VICTORY_TEXTURE_FULL_EVERY` reads it whole again.
+    reads: u64,
+    /// Frames a guarded texture stands off from asking the write watch after
+    /// the last asking found nothing written ([`quiet`]).
+    quiet: u32,
+    /// Until this frame the guarded texture is not asked at all. 0: it was
+    /// asked at the last check, or never.
+    quiet_until: u64,
 }
 
 impl Last {
@@ -383,8 +398,67 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// yet is filled with what is there all the same ([`fill_unlocked`]): a list
 /// has recorded the upload from it by then.
 fn no_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
+    crate::asked!("VICTORY_TEXTURE_NO_WAIT")
+}
+
+/// Whether a frame's texture reads through the kernel are smoothed to a
+/// budget (`VICTORY_TEXTURE_SMOOTH=0` turns it off; on, and A/B-flippable). While the
+/// world streams, the runtime is remapping all the time and the refreshes
+/// that do not wait read through the kernel instead — 0.6 ms a megabyte,
+/// tens of them a frame. A burst saturates system memory (this box has
+/// 24 GB of DDR4 feeding an 8 GB card) exactly when the picture is moving
+/// fastest, which is the stutter the frame-rate lines show as lone
+/// 300 ms-plus frames. Capped, a frame reads only so much at once and the
+/// rest goes over the next frames, as a page that was not there already
+/// does; nothing is dropped and no lock is waited on.
+///
+/// On by default since the run of 2026-11-30, an 8-phase A/B of 15 s phases:
+/// median frame time 58.0 ms with the cap off against 52.6 with it on, p90
+/// 65.7 against 59.4, and textures re-uploaded untracked at the same rate
+/// either way (0.00 and 0.01 per thousand draws): the game spends less of a
+/// frame reading, and the lone 300 ms frames come with it. Of 64 MB a frame
+/// (`VICTORY_TEXTURE_KERNEL_MB`), which is a third of what the streaming of
+/// a moving view reads through the kernel in a frame, so an ordinary frame is
+/// not capped at all.
+/// `_analysis/anomaly-texture-smooth-20261130-225250`.
+fn smoothing() -> bool {
+    crate::toggled!("VICTORY_TEXTURE_SMOOTH")
+}
+
+/// How many megabytes a frame may read through the kernel while smoothing is
+/// on (`VICTORY_TEXTURE_KERNEL_MB`, default 64: about a third of a 1080p
+/// frame's worth at 60 fps of headroom, enough not to slow ordinary frames
+/// and to clip only the pathological bursts).
+fn kernel_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_KERNEL_MB").ok().and_then(|v| v.parse().ok()).filter(|m| *m > 0).unwrap_or(64)
+    })
+}
+
+/// Whether `size` bytes of kernel read fit this frame's smoothing budget.
+pub(crate) fn kernel_budget(size: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !smoothing() {
+        return true;
+    }
+    let cap = kernel_mb() << 20;
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SPENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let frame = crate::frame::current();
+    if FRAME.load(Relaxed) != frame {
+        // One thread wins the reset of a new frame; the others may spend a
+        // frame early, which a soft cap allows.
+        FRAME.store(frame, Relaxed);
+        SPENT.store(0, Relaxed);
+    }
+    let spent = SPENT.fetch_add(size as u64, Relaxed);
+    if spent < cap {
+        true
+    } else {
+        SPENT.fetch_sub(size as u64, Relaxed);
+        false
+    }
 }
 
 /// Whether a refresh that does not wait ([`no_wait`]) and finds a page
@@ -506,6 +580,145 @@ fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> 
         crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
         f(read)
     })
+}
+
+/// Whether a refresh of a write-watched texture reads only the levels the
+/// title wrote to (`VICTORY_TEXTURE_DIRTY_SPANS=1`; off, A/B-flippable).
+///
+/// The write-watch answers in 64 KiB pages, and the pages are what the
+/// refresh throws away: the answer "written" leads to a read of the whole
+/// texture through the kernel, 0.6 ms a megabyte, and to hashing and
+/// detiling every level of it ([`Staging::dirty_runs`]). A 40 MB texture
+/// with one level streamed in is 24 ms and 40 MB of system-memory bandwidth
+/// spent that way, and it is bandwidth this box has little of while the world
+/// moves (24 GB of DDR4 feeding an 8 GB card): the frame-rate lines' lone
+/// 300 ms frames. Kept, the levels a written page falls in are read anew,
+/// whole, and the other levels keep the staging bytes the host copy holds
+/// already — the same answer for the picture at a fraction of the reading.
+///
+/// What it costs: the watch was already the authority on whether a texture
+/// changed at all (the `!changed` return of [`refresh_timed`] passes a write
+/// it does not see over in silence, switch or not). A write it sees in one
+/// level and misses in another used to be caught by the whole re-read of the
+/// first; now the texture is read whole every
+/// `VICTORY_TEXTURE_FULL_EVERY`-th refresh to catch it, as the hash of a
+/// guarded texture is taken every eighth check to catch what its guard
+/// misses.
+fn dirty_spans() -> bool {
+    crate::asked!("VICTORY_TEXTURE_DIRTY_SPANS")
+}
+
+/// Refreshes of a texture between the ones that read it whole
+/// (`VICTORY_TEXTURE_FULL_EVERY`, default 8).
+fn full_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FULL_EVERY").ok().and_then(|v| v.parse().ok()).filter(|e| *e > 0).unwrap_or(8)
+    })
+}
+
+/// Refreshes that read only the levels written to, the bytes of title
+/// memory they read, and the bytes they did not have to read; then the
+/// refreshes that could have ([`dirty_spans`]) and why they did not: no level
+/// map of the texture, the journal had no page list of it, the staging buffer
+/// does not hold a whole read yet or is due one, and writes spread over so
+/// much of the texture that reading it whole is the cheaper ask.
+pub(crate) static SPANS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub(crate) const SPAN_PARTLY: usize = 0;
+pub(crate) const SPAN_BYTES: usize = 1;
+pub(crate) const SPAN_SPARED: usize = 2;
+pub(crate) const SPAN_ASKED: usize = 3;
+pub(crate) const SPAN_NO_MAP: usize = 4;
+/// 5 is left out: asking a texture for its pages answers with them, whatever
+/// the answer was taken from, so there is no "no page list" case to count.
+pub(crate) const SPAN_NOT_FULL: usize = 6;
+pub(crate) const SPAN_TOO_MUCH: usize = 7;
+
+/// Whether a guarded texture whose askings have found no write stands off
+/// from asking the write watch for a few frames (`VICTORY_TEXTURE_QUIET=1`;
+/// off, A/B-flippable).
+///
+/// A frame's refreshes ask the kernel about 1.4 GB of title memory and are
+/// answered by 3.7 MB written: of a 19.6 ms refresh line, 11.6 ms is the
+/// asking and not the reading, and it is paid over again for textures the
+/// title stopped touching as soon as they streamed in (run
+/// `_analysis/anomaly-dirty-spans-20261130-231609`: 122 askings a frame,
+/// 944 pages of 4 KiB found written). Standing off asks a silent texture
+/// every 2nd, 4th, 8th frame, and back to every frame the moment an asking
+/// finds a write, so a texture that is streaming keeps its one-frame answer.
+///
+/// What it costs: a write to a texture in its stand-off is seen up to
+/// `VICTORY_TEXTURE_QUIET_FRAMES` frames late. Nothing is lost meanwhile:
+/// the asking is what clears the marks the kernel reports, so a mark made in
+/// the stand-off is there for the next asking. And a frame the texture would
+/// be hashed on, or found hot, is never a frame it stands off on, so the
+/// periodic hash that catches what the watch cannot see keeps its period.
+///
+/// Measured, it is no gain, and what it measured is worth keeping: in an
+/// 8-phase A/B of 15 s phases
+/// (`_analysis/anomaly-quiet-20261130-233023`) 208 refreshes a frame stood
+/// off and the asking did not get cheaper — 5,8 ms of it off against 6,4 on,
+/// 67 kernel callings off against 77 on, median 60,0 against 63,6 ms. The
+/// refreshes a frame pays for are thus not the ones asking the kernel: the
+/// submission's [`crate::watch::ask_ahead`] has the answer already, and what
+/// a refresh costs is the look in the journal, not the question to Windows.
+/// Off.
+fn quiet() -> bool {
+    crate::asked!("VICTORY_TEXTURE_QUIET")
+}
+
+/// The longest stand-off a texture is given (`VICTORY_TEXTURE_QUIET_FRAMES`,
+/// default 8: the period the guarded texture's hash is already taken at).
+fn quiet_max() -> u32 {
+    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_QUIET_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|m| *m > 0 && *m <= 64)
+            .unwrap_or(8)
+    })
+}
+
+/// Since the last frame-rate line, of the guarded refreshes: those that
+/// stood off, the askings made, of them those that found a write and those
+/// that found none, the frames of stand-off granted in all and the longest
+/// one granted.
+pub(crate) static QUIET: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) const QUIET_STOOD: usize = 0;
+pub(crate) const QUIET_ASKED: usize = 1;
+pub(crate) const QUIET_HIT: usize = 2;
+pub(crate) const QUIET_SILENT: usize = 3;
+pub(crate) const QUIET_FRAMES: usize = 4;
+pub(crate) const QUIET_LONGEST: usize = 5;
+
+/// The 64 KiB pages of `[start, start + size)` written after `after`, in page
+/// order, with the asking that answers — the asking [`refresh_timed`] has to
+/// make anyway to know whether to read at all, so keeping the pages costs
+/// nothing. `None` when the memory is not write-watched and the refresh has
+/// to fall back to hashing the texture.
+///
+/// The journal's known answer says yes or no without a page vector; when it
+/// covers the range, [`crate::watch::asked`] has the very same answer page by
+/// page. Only a real asking is left otherwise, and it answers in pages to
+/// begin with.
+fn watched_pages(start: usize, size: usize, after: u64) -> Option<(u64, Vec<usize>)> {
+    let pages = |written: Vec<(usize, u64)>| {
+        let mut pages: Vec<usize> = written.into_iter().filter(|&(_, write)| write > after).map(|(page, _)| page).collect();
+        pages.sort_unstable();
+        pages
+    };
+    let end = start + size;
+    if let Some((now, changed)) = crate::watch::known_writes_after(start, end, false, after) {
+        if after != 0 && !changed {
+            return Some((now, Vec::new()));
+        }
+        if let Some((now, written)) = crate::watch::asked(start, end) {
+            return Some((now, pages(written)));
+        }
+        return Some((now, Vec::new()));
+    }
+    crate::watch::writes_after(start, end, false, after).map(|(now, written)| (now, pages(written)))
 }
 
 /// Whether title memory changed after `after`. The journal's known answers
@@ -1179,7 +1392,7 @@ impl Staging {
         };
         let minimum = self.layout.bytes_from(self.mips - 1).min(self.read as u64) as usize;
         let result = with_indexed_snapshot(self.memory, self.read, minimum, observed, mapping, |read, coverage| {
-            if !self.detile(read, &mut last) {
+            if !self.detile(read, &mut last, None) {
                 return false;
             }
             let hash = digest(read);
@@ -1300,6 +1513,8 @@ impl Staging {
             last.hash = None;
             last.asked = 0;
             last.staged_versions.clear();
+            // What the buffer holds is not known good: read it whole again.
+            last.full = false;
         }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -1323,20 +1538,71 @@ impl Staging {
         if alone && last.hash.is_some() {
             return 0;
         }
-        if !alone && let Some((now, changed)) = waited(1, || writes_after(start, start + size, false, last.asked)) {
-            if last.asked != 0 && !changed {
+        if !alone && let Some((now, written)) = waited(1, || watched_pages(start, size, last.asked)) {
+            if last.asked != 0 && written.is_empty() {
                 return 0;
             }
             last.asked = now;
-            // Read through the copy, which stands unmapped pages: memory of
-            // big pools is too slow to ask page by page.
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read, last);
-            });
+            // Only the levels a written page falls in need reading anew
+            // (`dirty_spans`). One refresh in `full_every` reads the texture
+            // whole, to catch a write the watch reported for one level while
+            // missing another.
+            let mut runs = None;
+            // Counted whichever way the switch is set: a texture the staging
+            // buffer has no level map of can never be read level by level,
+            // and how often that is so decides whether the lever below is
+            // worth anything to this game's memory.
+            let mapped = !self.source_spans.is_empty() && self.source_spans.iter().all(Option::is_some);
+            if !mapped {
+                use std::sync::atomic::Ordering::Relaxed;
+                SPANS[SPAN_NO_MAP].fetch_add(1, Relaxed);
+            } else if dirty_spans() {
+                use std::sync::atomic::Ordering::Relaxed;
+                SPANS[SPAN_ASKED].fetch_add(1, Relaxed);
+                if !last.full || last.reads % full_every() == 0 {
+                    SPANS[SPAN_NOT_FULL].fetch_add(1, Relaxed);
+                } else {
+                    runs = self.dirty_runs(start, size, &written);
+                    if runs.is_none() {
+                        SPANS[SPAN_TOO_MUCH].fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            last.reads += 1;
+            let read = match &runs {
+                None => {
+                    // Read through the copy, which stands unmapped pages:
+                    // memory of big pools is too slow to ask page by page.
+                    with_read(size, |read| {
+                        crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                        self.detile(read, last, None);
+                    });
+                    size
+                }
+                Some((runs, mask)) => {
+                    let bytes: usize = runs.iter().map(|&(from, to)| to - from).sum();
+                    with_read(size, |read| {
+                        for &(from, to) in runs {
+                            // SAFETY: the runs are the texture's bytes,
+                            // which `dirty_runs` keeps within the read it
+                            // gives them to, and the copy stands pages that
+                            // are not there.
+                            unsafe {
+                                crate::host::copy_mapped(read.as_mut_ptr().add(from), self.memory.add(from), to - from, false);
+                            }
+                        }
+                        self.detile(read, last, Some(mask));
+                    });
+                    use std::sync::atomic::Ordering::Relaxed;
+                    SPANS[SPAN_PARTLY].fetch_add(1, Relaxed);
+                    SPANS[SPAN_BYTES].fetch_add(bytes as u64, Relaxed);
+                    SPANS[SPAN_SPARED].fetch_add((size - bytes) as u64, Relaxed);
+                    bytes
+                }
+            };
             #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
-            return size;
+            crate::copystat::add(crate::copystat::C::TexWatched, read as u64);
+            return read;
         }
         // View memory has no write-watch, and a texture there was hashed
         // whole at every check: 229 MB and 51 ms a frame in a gameplay view
@@ -1351,27 +1617,47 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        const HASH_EVERY: u64 = 8;
+        let frame = crate::frame::current();
+        let turn = frame.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY);
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, changed)) = waited(1, || writes_after(start, start + size, true, last.asked))
         {
-            const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && !changed;
-            last.asked = now;
-            let frame = crate::frame::current();
-            let turn = frame
-                .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
-            if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
-            }
-            let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot && last.partial.is_none() {
+            // A texture the watch has been telling as unwritten is not asked
+            // at all on most of the frames (`quiet`). The frames it would be
+            // hashed on, and the frames it is hot on, are left out: what the
+            // watch cannot see keeps to be caught as often as it was.
+            if last.asked != 0 && !turn && frame >= last.hot_until && frame < last.quiet_until {
+                QUIET[QUIET_STOOD].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return 0;
             }
-            blind = unwritten;
+            if let Some((now, changed)) = waited(1, || writes_after(start, start + size, true, last.asked)) {
+                let unwritten = last.asked != 0 && !changed;
+                last.asked = now;
+                QUIET[QUIET_ASKED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                QUIET[if unwritten { QUIET_SILENT } else { QUIET_HIT }]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if !unwritten {
+                    // Written: asked again at the next check, as before.
+                    last.quiet = 0;
+                    last.quiet_until = 0;
+                } else if quiet() {
+                    last.quiet = (last.quiet * 2).clamp(1, quiet_max());
+                    last.quiet_until = frame + u64::from(last.quiet);
+                    QUIET[QUIET_FRAMES].fetch_add(u64::from(last.quiet), std::sync::atomic::Ordering::Relaxed);
+                    QUIET[QUIET_LONGEST].fetch_max(u64::from(last.quiet), std::sync::atomic::Ordering::Relaxed);
+                }
+                // A texture starts hot: one written that way from its first
+                // frames on changes before the hash has ever caught it.
+                if last.hot_until == 0 {
+                    last.hot_until = frame + HOT_FRAMES;
+                }
+                let hot = hot_textures() && frame < last.hot_until;
+                if unwritten && !turn && !hot && last.partial.is_none() {
+                    return 0;
+                }
+                blind = unwritten;
+            }
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1425,7 +1711,7 @@ impl Staging {
                 }
                 // A readable mip filled with zeros is valid texture data.
                 last.hash = Some(hash);
-                self.detile(read, last);
+                self.detile(read, last, None);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1449,7 +1735,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(tiled, last);
+                self.detile(tiled, last, None);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1472,10 +1758,10 @@ impl Staging {
             with_read(size, |snapshot| {
                 snapshot.copy_from_slice(tiled);
                 drop(mapped_guard);
-                self.detile(snapshot, last);
+                self.detile(snapshot, last, None);
             });
         } else {
-            self.detile(tiled, last);
+            self.detile(tiled, last, None);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1491,6 +1777,17 @@ impl Staging {
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        if !kernel_budget(size) {
+            // The frame's share of the kernel is spent: read over the next
+            // frames instead of all at once. What was learnt about writes is
+            // dropped (`asked` reset) so the texture is looked at again next
+            // refresh whether or not the title wrote to it, as a page that
+            // was not there is: a capped read must never leave a texture
+            // stale, or streaming would drop it for good.
+            UNLOCKED[1].fetch_add(1, Relaxed);
+            last.asked = 0;
+            return 0;
+        }
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
@@ -1498,7 +1795,7 @@ impl Staging {
             let hash = digest(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                self.detile(read, last);
+                self.detile(read, last, None);
             }
             true
         });
@@ -1539,7 +1836,7 @@ impl Staging {
             }
             if got != 0 {
                 last.hash = Some(digest(read));
-                self.detile(read, last);
+                self.detile(read, last, None);
             }
             got
         });
@@ -1555,8 +1852,65 @@ impl Staging {
         size
     }
 
+    /// The levels of `[start, start + size)` that hold a written page, and
+    /// the bytes of title memory to read to have those levels whole
+    /// ([`dirty_spans`]). `None` when the texture is to be read whole
+    /// anyway: no level map, nothing written of it, or runs that come to most
+    /// of its bytes, which the kernel's copy charges for by the run.
+    fn dirty_runs(&self, start: usize, size: usize, written: &[usize]) -> Option<(Vec<(usize, usize)>, Vec<bool>)> {
+        if written.is_empty() {
+            return None;
+        }
+        // The written pages, as bytes of the texture's memory.
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for &page in written {
+            let from = page.checked_mul(crate::watch::PAGE)?;
+            if from + crate::watch::PAGE <= start || from >= start + size {
+                continue;
+            }
+            let (from, to) = (from - start, (from + crate::watch::PAGE - start).min(size));
+            match hits.last_mut() {
+                Some(last) if last.1 == from => last.1 = to,
+                _ => hits.push((from, to)),
+            }
+        }
+        if hits.is_empty() {
+            return None;
+        }
+        // A level is read anew whole: its bytes are hashed and detiled as
+        // one, and part of them is of no use to the staging buffer.
+        let mut mask = vec![false; self.source_spans.len()];
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (i, span) in self.source_spans.iter().enumerate() {
+            let span = span.as_ref()?;
+            // A level reaching past the bytes read: this texture's map is not
+            // one to cut reads by, so read it whole, as the hash does.
+            if span.end > size {
+                return None;
+            }
+            if !hits.iter().any(|&(from, to)| from < span.end && span.start < to) {
+                continue;
+            }
+            mask[i] = true;
+            match runs.last_mut() {
+                // Levels of one texture lie within a page of each other: read
+                // them as one run rather than ask the kernel twice.
+                Some(last) if last.1 + crate::watch::PAGE >= span.start => last.1 = last.1.max(span.end),
+                _ => runs.push((span.start, span.end)),
+            }
+        }
+        let read: usize = runs.iter().map(|&(from, to)| to - from).sum();
+        if read >= size - size / 4 || runs.len() > 16 {
+            return None;
+        }
+        Some((runs, mask))
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8], last: &mut Last) -> bool {
+    /// With `only`, the levels of that mask are the ones `tiled` was read
+    /// anew for: the others keep the staging bytes they hold, which the host
+    /// copy holds as well ([`Staging::dirty_runs`]).
+    fn detile(&self, tiled: &[u8], last: &mut Last, only: Option<&[bool]>) -> bool {
         let incremental = !self.source_spans.is_empty();
         if incremental && last.staged_versions.is_empty() {
             last.staged_versions.resize(self.source_spans.len(), None);
@@ -1576,7 +1930,7 @@ impl Staging {
             u32::MAX
         };
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if only.is_none() && tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -1588,6 +1942,11 @@ impl Staging {
         // its shared bytes once. A change refreshes the entire group.
         let mut previous: Option<(&std::ops::Range<usize>, blake3::Hash)> = None;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            if only.is_some_and(|only| !only.get(i).copied().unwrap_or(true)) {
+                // Not read anew: its bytes were not written, and are where
+                // they were. The host copy holds them as they are.
+                continue;
+            }
             let version = self.source_spans.get(i).and_then(Option::as_ref).and_then(|span| {
                 if let Some((old, hash)) = previous && old == span {
                     return Some(hash);
@@ -1624,12 +1983,18 @@ impl Staging {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 last.hash = None;
                 last.staged_versions.clear();
+                // What the buffer holds of the levels before this one is not
+                // known good any more: read it whole to know.
+                last.full = false;
                 self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
                 return false;
             }
             if incremental {
                 last.staged_versions[i] = version;
             }
+        }
+        if only.is_none() {
+            last.full = true;
         }
         if changed {
             self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -39,12 +39,18 @@ const MAP_RETRY_LIMIT: Duration = Duration::from_millis(40);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_UPLOAD_AHEAD") {
-        return on;
-    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
+    let kept = *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"));
+    #[cfg(feature = "diagnostics")]
+    {
+        // Read once for the phase to come by; the variable no longer rules
+        // while `VICTORY_AB` names this switch.
+        crate::ab::pick("VICTORY_UPLOAD_AHEAD").unwrap_or(kept)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        kept
+    }
 }
 
 /// An upload on its way.

@@ -554,13 +554,18 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    // `VICTORY_AHEAD_WIDE=1`: merge pieces into runs three times the gap
+    // apart, so fewer kernel askings each walk more pages. A wider run is one
+    // page-table walk over a span the title may not have touched between its
+    // pieces; measured against the 8 MB gap in one run.
+    let gap = if crate::asked!("VICTORY_AHEAD_WIDE") { AHEAD_GAP * 3 } else { AHEAD_GAP };
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -871,6 +876,30 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     if let Some(pages) = kernel_written(first, last) {
         written.extend(pages);
         asked.push((first, last));
+        return;
+    }
+    // `VICTORY_AHEAD_DIRECT=1`: the run spans memory the kernel will not
+    // answer as one, so ask each piece on its own, once. Bisecting the span
+    // instead asks whole halves that refuse again: measured at 376 refused
+    // callings against 67 answered ones in a frame, and a calling costs some
+    // 20 microseconds whatever it walks, which is most of the 9.8 ms the
+    // asking of a frame runs to
+    // (`_analysis/anomaly-quiet-20261130-233023`).
+    //
+    // Measured against that, it is worse: an 8-phase A/B of 20 s phases
+    // (`_analysis/anomaly-ahead-direct-20261130-234639`) answered 94 callings
+    // over 1 026 MB in 12,5 ms with it on against 79 over 871 MB in 10,7 ms
+    // off, refused 288 against 244, and the frame's median went from 62,3 ms
+    // to 70,7. The refusal is the cheaper of the two costs: one merged asking
+    // answers several pieces for what a piece alone costs. Left in as the
+    // switch that says so; off.
+    if crate::asked!("VICTORY_AHEAD_DIRECT") {
+        for &(first, last) in pieces {
+            if let Some(pages) = kernel_written(first, last) {
+                written.extend(pages);
+                asked.push((first, last));
+            }
+        }
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
@@ -1661,6 +1690,23 @@ fn rest() -> std::time::Duration {
         let us = *US.get_or_init(|| {
             std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3000)
         });
+        // `VICTORY_GUARD_REST_LONG=1`: rest three times as long. A block the
+        // title is still writing is counted written while it rests, so a
+        // longer rest is asked about as written more times without the block
+        // flipping read-only and faulting again (the frame line's changing
+        // protections). Measured against the 3,000 default in one run.
+        //
+        // What it risks, and why it is not promoted on frame time alone: during
+        // the rest a write into the block is not seen until the rest is over,
+        // so a texture's bytes can stay out of the CPU's side for three times
+        // as long — the frame line's "textures uploaded again untracked" is the
+        // count of that being found late, and it went up with the rest in the
+        // run that tried it (ab-batch2, ~9x the baseline's rate per second of
+        // gameplay). Judge it with `parse-anomaly.ps1`, not with the median.
+        #[cfg(feature = "diagnostics")]
+        if crate::asked!("VICTORY_GUARD_REST_LONG") {
+            return std::time::Duration::from_micros(us.max(9000));
+        }
         std::time::Duration::from_micros(us)
     }
 }

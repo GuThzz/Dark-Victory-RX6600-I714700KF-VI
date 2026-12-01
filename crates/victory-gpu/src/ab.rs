@@ -53,6 +53,19 @@ struct Phase {
     drawn: u64,
     frames: Vec<f32>,
     draws: u64,
+    /// Textures found changed after their upload with nothing to tell of
+    /// it, seen in this phase ([`crate::draw::HEAP_TEXTURES_RECHECKED`]).
+    /// A switch that lets the title write texture memory without our
+    /// knowing shows here before it shows on screen: the slot is uploaded
+    /// again from what the copy holds, and the frame shows bytes that are
+    /// neither what the title wrote nor what the card held.
+    stale: u64,
+}
+
+/// Textures uploaded again because they changed with nothing to tell of
+/// it, since the start.
+pub(crate) fn stale_uploads() -> u64 {
+    crate::draw::HEAP_TEXTURES_RECHECKED[1].load(Relaxed)
 }
 
 /// The frames' mean, median and nine tenths.
@@ -84,6 +97,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         drawn,
         frames: Vec::new(),
         draws: 0,
+        stale: stale_uploads(),
     });
     if (now - p.began).as_secs_f64() > 1.0 {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
@@ -98,19 +112,39 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
-    tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
-        p.number,
-        on.join(" "),
-        p.frames.len(),
-        p.draws as f64 / p.frames.len().max(1) as f64
-    );
+    // Anomalies per thousand draws: a frame-rate delta says nothing on its
+    // own, and a switch that trades texture freshness for milliseconds is
+    // not a gain. `frames` are the phase's, and it says so when there are
+    // too few to judge by.
+    let stale = stale_uploads().saturating_sub(p.stale);
+    let per_mille = stale as f64 * 1000.0 / (p.draws.max(1) as f64);
+    if stale == 0 {
+        tracing::info!(
+            "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame, {stale} textures uploaded again untracked",
+            p.number,
+            on.join(" "),
+            p.frames.len(),
+            p.draws as f64 / p.frames.len().max(1) as f64
+        );
+    } else {
+        tracing::info!(
+            "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame, {stale} textures uploaded again untracked ({per_mille:.1} per 1000 draws{})",
+            p.number,
+            on.join(" "),
+            p.frames.len(),
+            p.draws as f64 / p.frames.len().max(1) as f64,
+            if p.frames.len() < 30 { ", few frames" } else { "" }
+        );
+    }
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
     BITS.store(will, Relaxed);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
+    // Measured from here on, so that a phase is not blamed for what the
+    // ones before it left unuploaded.
+    p.stale = stale_uploads();
 }
 
 #[cfg(test)]
