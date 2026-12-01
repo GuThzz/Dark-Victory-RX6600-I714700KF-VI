@@ -94,6 +94,18 @@ impl Journal {
 
 impl PageNotes {
     fn all_recent(&self, first: usize, last: usize, after: u64, mut test: impl FnMut(usize, u64) -> bool) -> bool {
+        // Nothing in the part was found written after `after`, so every
+        // page's note is `<= after` and the walk below would say true for
+        // all of them: say it here, without the walk.
+        if after != 0 && high_water() && self.max <= after {
+            #[cfg(feature = "diagnostics")]
+            HIGH[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        #[cfg(feature = "diagnostics")]
+        if after != 0 {
+            HIGH[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut check = |start, end| {
             self.written.range(start..end).all(|(&page, &write)| write <= after || test(page, write))
         };
@@ -115,6 +127,7 @@ impl PageNotes {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        self.max = self.max.max(now);
         let latest = self.latest.entry(page / JOURNAL_REGION_PAGES).or_default();
         *latest = (*latest).max(now);
         if parts == WHOLE || !parts_on() {
@@ -231,9 +244,29 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 
 const JOURNAL_REGION_PAGES: usize = (2 << 20) / PAGE;
 
+/// `VICTORY_NOTHING_NEW`: journal looks a part's high-water answered
+/// without walking its pages, and looks that still had to walk them. Most
+/// of a frame's refreshes copy nothing; the answer costs a compare here and
+/// a page walk there.
+#[cfg(feature = "diagnostics")]
+pub(crate) static HIGH: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a part's high-water may answer "nothing written after that".
+/// Exact either way: it only spares the walk of pages none of which can be
+/// newer than the generation the caller already holds.
+#[inline]
+fn high_water() -> bool {
+    crate::asked!("VICTORY_NOTHING_NEW")
+}
+
 struct PageNotes {
     /// Page number â†’ the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// The highest asking that found a write anywhere in this part, raised
+    /// only under the part's lock ([`PageNotes::note`]): a reader holding
+    /// that lock cannot see a `max` behind a note it would have to report.
+    /// See [`high_water`].
+    max: u64,
     /// Upper bound on write generations for each 2 MiB span with journal entries.
     latest: BTreeMap<usize, u64>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
@@ -247,6 +280,7 @@ impl PageNotes {
         Self {
             written: BTreeMap::new(),
             latest: BTreeMap::new(),
+            max: 0,
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
         }
     }
@@ -492,9 +526,49 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         {
             tally(10, u64::from(failed));
             tally(11, started.elapsed().as_nanos() as u64);
+            // Why a run was refused. Some 172 of a frame's 226 callings are
+            // refused at some 30 microseconds each, and it is not our own
+            // read-only blocks that cause it (2 of 172 reached one:
+            // `_analysis/anomaly-ahead-apart-20261201-002353`), so the error
+            // is the only sign of what a run must not be drawn over.
+            // ERROR_INVALID_PARAMETER (87) is memory the kernel keeps no
+            // write-watch of at all.
+            if failed {
+                let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                tally(15 + usize::from(err != 87), 1);
+                tally(17, (last - first) as u64);
+                // The widest run the kernel refused this frame: what a cap on
+                // the merged run has to move, and the only sign in a phase's
+                // average that the cap is what moved it.
+                #[cfg(feature = "diagnostics")]
+                REFUSED_WIDE.fetch_max((last - first) as u64, std::sync::atomic::Ordering::Relaxed);
+                // Name it once: three quarters of a frame's callings are
+                // refused, none of them for the error the code expects
+                // (measured in `_analysis/anomaly-baseline-20261201-002946`),
+                // and guessing at the cause of the rest has been tried three
+                // times. The first one says what a run must not span.
+                static NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !NAMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        "the write watch refused its first asking: error {}, over {:.1} MB at a {:.0} KiB granularity, {} entries wanted",
+                        err,
+                        ((last - first) * PAGE) as f64 / 1048576.0,
+                        granularity / 1024,
+                        count,
+                    );
+                }
+            }
         }
         if failed {
+            // The wall is remembered whatever asked: the refresh of one range
+            // and the merged run of many learn the same thing about it.
+            if memo() {
+                remember_refusal(first, last);
+            }
             return None;
+        }
+        if memo() {
+            forget_refusals(first, last);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -525,6 +599,83 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// `VICTORY_AHEAD_MEMO=1`: remember the ranges the write watch refuses.
+///
+/// Error 87 says the kernel keeps no write watch over the asked memory, which
+/// is a property of the address range, not of the moment: the same 196 refused
+/// callings of a frame (`_analysis/anomaly-ahead-small-20261201-011717`, with
+/// the merged run already capped at [`AHEAD_GAP`]) are paid again every frame,
+/// and each is a rung of a bisection that ends where it began. A refused range
+/// becomes a wall the merge does not cross, an answered one cuts the wall back
+/// to what never answered, and a run that would start inside a wall is not
+/// asked at all - its ranges fall back to the refresh's own asking, so the memo
+/// costs coverage it was refused anyway and never costs freshness.
+///
+/// Measured, and it moves nothing: of 263 frames' lines not one stopped a run
+/// (`_analysis/anomaly-ahead-memo-20261201-013720`, 4 phases on). The reason is
+/// in the same log: the widest refused asking is still 38 MB with the merge
+/// capped at [`AHEAD_GAP`], so the refusals are not merged runs at all - they
+/// are the ranges a refresh asks for itself, over memory the title never made
+/// write-watched. [`ask_ahead`] cannot be given a wall it is not shown. The
+/// switch stays as the measurement that says so; the fix belongs where
+/// [`writes_after`] is answered `None`. Off.
+#[inline]
+fn memo() -> bool {
+    crate::asked!("VICTORY_AHEAD_MEMO")
+}
+
+/// Walls: page ranges the write watch refused, first page to last. Few by
+/// nature (title memory that is not write-watched is not large), and [`ask_ahead`]
+/// works from a snapshot of them, so no lock is held across an asking.
+static REFUSALS: std::sync::RwLock<std::collections::BTreeMap<usize, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// The write watch refused `[first, last)`: it is a wall, joined with the walls
+/// it touches so the map stays small whatever order the refusals come in.
+fn remember_refusal(first: usize, last: usize) {
+    let mut walls = REFUSALS.write().unwrap_or_else(|e| e.into_inner());
+    // Bounded: the snapshot is scanned linearly, and a refusal of a range this
+    // map cannot hold any more of is only a missed saving.
+    if walls.len() >= 256 && !walls.contains_key(&first) {
+        return;
+    }
+    let joined: Vec<(usize, usize)> = walls
+        .iter()
+        .filter(|(s, e)| **s < last && **e > first)
+        .map(|(&s, &e)| (s, e))
+        .collect();
+    let (mut start, mut end) = (first, last);
+    for (s, e) in joined {
+        walls.remove(&s);
+        start = start.min(s);
+        end = end.max(e);
+    }
+    walls.insert(start, end);
+}
+
+/// The write watch answered `[first, last)`: whatever wall reached into it was
+/// about a wider run than this, so the answered middle is cut out of it.
+fn forget_refusals(first: usize, last: usize) {
+    let mut walls = REFUSALS.write().unwrap_or_else(|e| e.into_inner());
+    if walls.is_empty() {
+        return;
+    }
+    let cut: Vec<(usize, usize)> = walls
+        .iter()
+        .filter(|(s, e)| **s < last && **e > first)
+        .map(|(&s, &e)| (s, e))
+        .collect();
+    for (s, e) in cut {
+        walls.remove(&s);
+        if s < first {
+            walls.insert(s, first);
+        }
+        if e > last {
+            walls.insert(last, e);
+        }
+    }
+}
 
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
@@ -559,6 +710,39 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // page-table walk over a span the title may not have touched between its
     // pieces; measured against the 8 MB gap in one run.
     let gap = if crate::asked!("VICTORY_AHEAD_WIDE") { AHEAD_GAP * 3 } else { AHEAD_GAP };
+    // `VICTORY_AHEAD_APART=1`: do not draw a run across a block made
+    // read-only by our hand, which the kernel refuses the asking of whole
+    // (some 218 refused callings against 68 answered ones in a frame, at
+    // some 30 microseconds the call: `_analysis/anomaly-nothing-new-20261201-001358`).
+    // Only the ground between two pieces is looked at: a guard inside a piece
+    // of its own refuses that piece whether or not it is merged, so stopping
+    // there would only ask the rest of the run on its own.
+    //
+    // Measured, and it stops nothing: of a frame's 172 refused callings, 2
+    // reached a block we made read-only, and with the switch on no merge was
+    // stopped at a guard (`_analysis/anomaly-ahead-apart-20261201-002353`,
+    // 4 phases per side). The refusals are of another memory — see the error
+    // split in [`kernel_written`]. Left in as the switch that says so; off.
+    let apart = crate::asked!("VICTORY_AHEAD_APART");
+    // `VICTORY_AHEAD_SMALL=0`: merge no run larger than the gap a merge may
+    // cross at all. The first refused asking measured spans 38 MB of title
+    // memory (`error 87`, memory the kernel keeps no write watch of), which a
+    // run of the submission's whole neighbourhood walks into over and over:
+    // 377 refused callings of 517 in a frame, 722 MB of asking refused
+    // (`_analysis/anomaly-baseline-20261201-002946`). On: [`ahead_small`].
+    let small = ahead_small().min(AHEAD_MAX);
+    // The walls the write watch has refused (`VICTORY_AHEAD_MEMO`), taken once:
+    // no lock may be held across an asking, which is what notes a new one.
+    let walls: Vec<(usize, usize)> = if memo() {
+        REFUSALS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(&s, &e)| (s, e))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -566,10 +750,32 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + gap
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && last.max(pieces[k].1) - first <= small
         {
+            if apart && guarded(last * PAGE, pieces[k].0 * PAGE) {
+                #[cfg(feature = "diagnostics")]
+                tally(18, 1);
+                break;
+            }
+            // The run would be refused for reaching a range the kernel answered
+            // 87 about once already; the halves the bisection tries with it are
+            // refused the same way, so the asking is stopped short.
+            if walls.iter().any(|&(s, e)| s < pieces[k].1 && e > last) {
+                #[cfg(feature = "diagnostics")]
+                tally(19, 1);
+                break;
+            }
             last = last.max(pieces[k].1);
             k += 1;
+        }
+        // A run that would start inside a wall is not asked at all: its ranges
+        // are left to the asking each refresh does for itself, which is what
+        // they were before the merge.
+        if walls.iter().any(|&(s, e)| s < last && e > first) {
+            #[cfg(feature = "diagnostics")]
+            tally(20, 1);
+            i = k;
+            continue;
         }
         ask_run(&pieces[i..k], &mut asked, &mut written);
         i = k;
@@ -878,6 +1084,15 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
         asked.push((first, last));
         return;
     }
+    // Why the run was refused: some 218 of a frame's 286 callings are
+    // refused, and a calling costs some 30 microseconds whatever it walks
+    // (`_analysis/anomaly-nothing-new-20261201-001358`, the flush's 9,1 ms).
+    // The blocks made read-only by our hand are the known cause: an asking
+    // that reaches one is refused whole, and the bisection below asks halves
+    // that refuse again. Counting which refusals hold one says whether
+    // [`ask_ahead`] should stop a run at the guard instead of bisecting it.
+    #[cfg(feature = "diagnostics")]
+    tally(13 + usize::from(!guarded(first * PAGE, last * PAGE)), 1);
     // `VICTORY_AHEAD_DIRECT=1`: the run spans memory the kernel will not
     // answer as one, so ask each piece on its own, once. Bisecting the span
     // instead asks whole halves that refuse again: measured at 376 refused
@@ -1073,7 +1288,21 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         return false;
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.all_recent(first, last, ranged, |page, write| write <= taken[page - first])
+        && j.all_recent(first, last, asked_after(ranged, taken), |page, write| write <= taken[page - first])
+}
+
+/// The generation a copy of these pages certainly holds: the asking that
+/// took a range holding the whole of it whole (`ranged`), or the oldest of
+/// the pages' own askings. Walking the journal from here instead of from
+/// `ranged` answers for every page whose note is older than all of them,
+/// and lets a part whose [`PageNotes::max`] is older answer at all
+/// ([`high_water`]); a page noted between the two still reaches the test.
+#[inline]
+fn asked_after(ranged: u64, taken: &[u64]) -> u64 {
+    if !high_water() {
+        return ranged;
+    }
+    ranged.max(taken.iter().copied().min().unwrap_or(0))
 }
 
 impl Tracked {
@@ -1529,9 +1758,15 @@ fn published(start: usize, end: usize) -> bool {
 /// opened by ourselves; nanoseconds waiting for the guards' lock and
 /// nanoseconds of changing protections (all threads); questions to Windows
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
-/// 4 KiB pages they found written.
+/// 4 KiB pages they found written; refused askings whose range reached a block
+/// made read-only (`[13]`) and the ones that did not (`[14]`); refused askings
+/// by error - not write-watched memory, 87, (`[15]`) and the rest (`[16]`) -
+/// and the 64 KiB pages the refused ranges spanned (`[17]`); and the runs a
+/// merge stopped at a read-only block (`[18]`, `VICTORY_AHEAD_APART`); and of
+/// the walls the memo of refusals moved - runs it stopped short of a refused
+/// range (`[19]`) and runs it kept unasked altogether (`[20]`).
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static ASKS: [std::sync::atomic::AtomicU64; 21] = [const { std::sync::atomic::AtomicU64::new(0) }; 21];
 
 #[cfg(feature = "diagnostics")]
 fn tally(what: usize, n: u64) {
@@ -1540,8 +1775,42 @@ fn tally(what: usize, n: u64) {
 
 /// [`ASKS`], taken.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 13] {
+pub(crate) fn asks() -> [u64; 21] {
     std::array::from_fn(|i| ASKS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The widest run the write watch refused, in 64 KiB pages, since it was last
+/// taken ([`refused_wide`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) static REFUSED_WIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`REFUSED_WIDE`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn refused_wide() -> u64 {
+    REFUSED_WIDE.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a merged ahead asking is capped at [`AHEAD_GAP`] instead of
+/// [`AHEAD_MAX`] - on, since it was measured.
+///
+/// The refusals are the write watch answering `ERROR_INVALID_PARAMETER` over
+/// memory it keeps no write watch of, and the widest merged run measured spanned
+/// 38 MB while the distance a merge may bridge at all is 8 MB, so it is the run
+/// that reaches the unwatched memory: 377 refused callings of 517 in a frame,
+/// 722 MB of asking refused (`_analysis/anomaly-baseline-20261201-002946`).
+/// Capping it, measured in one run over 9 phases
+/// (`_analysis/anomaly-ahead-small-20261201-011717`): median 69,1 -> 62,0 ms, p90
+/// 90,8 -> 73,8, the flush's copies 10,1 -> 7,1 ms, a frame's asking of the
+/// kernel 5,4 -> 4,5 ms, and no texture uploaded again more often (20 -> 13 per
+/// 1000 draws). `VICTORY_AHEAD_SMALL=0` turns it off, which is what the A/B
+/// flips to.
+#[inline]
+fn ahead_small() -> usize {
+    if crate::toggled!("VICTORY_AHEAD_SMALL") {
+        AHEAD_GAP
+    } else {
+        usize::MAX
+    }
 }
 
 /// The guards' lock, the wait for it counted.
@@ -2947,6 +3216,12 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    if memo() {
+        // What refused the write watch here was refused about memory that is
+        // gone: forget the walls this range reached, and let the asking answer
+        // for the new one.
+        forget_refusals(at / PAGE, at.saturating_add(len) / PAGE);
+    }
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 

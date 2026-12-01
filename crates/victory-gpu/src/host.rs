@@ -8608,9 +8608,11 @@ impl std::hash::Hasher for AddressHash {
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// Since the last frame-rate line: flushes of refreshes, their refreshes,
-/// those known to copy nothing, and those done on several threads.
+/// those known to copy nothing, and those done on several threads; then the
+/// microseconds the flush spent dropping those, and the microseconds it
+/// spent refreshing the copies that were left.
 #[cfg(feature = "diagnostics")]
-static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static FLUSHES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
@@ -8646,7 +8648,8 @@ fn split_line(frames: f64) {
     let fresh: Vec<f64> = crate::shadow::fresh_stats().iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
-         writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
+         writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, of which {:.1} ms \
+         was dropping them and {:.1} ms the copies left; {:.0} on \
          several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
@@ -8659,6 +8662,8 @@ fn split_line(frames: f64) {
         f[0],
         f[1],
         f[2],
+        f[4] / 1e3,
+        f[5] / 1e3,
         f[3],
         ms[9],
         ms[10] * 1e6,
@@ -8680,7 +8685,8 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
-         written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
+         written, {:.0} askings refused, {:.0} of them reaching a block we made read-only and {:.0} merges stopped at one \
+         (VICTORY_AHEAD_APART)); {:.0} questions about holes; view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only, {:.0} opened by ourselves; {:.1} ms \
          waiting for the guards, {:.1} ms changing protections; pages taken for the card: {:.1} MB compared, {:.1} MB of them \
          as they were, {:.1} MB to go up in {:.0} runs (VICTORY_SEND_CHANGED)",
@@ -8689,6 +8695,8 @@ fn split_line(frames: f64) {
         a[11] / 1e6,
         a[12],
         a[10],
+        a[13],
+        a[18],
         a[9],
         a[2],
         a[3],
@@ -8702,6 +8710,30 @@ fn split_line(frames: f64) {
         s[2] / 1048576.0,
         s[3],
     );
+    if a[10] != 0.0 {
+        let wide = crate::watch::refused_wide() as f64 * 64.0 / 1024.0;
+        tracing::info!(
+            "of the frame's {:.0} refused askings, {:.0} were refused for memory the kernel keeps no write-watch of and {:.0} for \
+             another reason, spanning {:.0} MB between them, the widest of them {:.1} MB; the memo of refused ranges stopped \
+             {:.0} runs short of a wall and kept {:.0} unasked (VICTORY_AHEAD_MEMO)",
+            a[10],
+            a[15],
+            a[16],
+            a[17] / 16.0,
+            wide,
+            a[19],
+            a[20],
+        );
+    }
+    let high = [0, 1].map(|i| crate::watch::HIGH[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if high[0] + high[1] != 0.0 {
+        tracing::info!(
+            "journal looks per frame a part's high-water answered without walking its pages (VICTORY_NOTHING_NEW=1): {:.0} answered, \
+             {:.0} still walked",
+            high[0],
+            high[1],
+        );
+    }
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
          first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
@@ -9242,7 +9274,11 @@ impl Batch {
         // Those known to copy nothing are dropped here, before anything is
         // asked of the kernel or any thread woken, in parallel when many.
         let mut spans = spans;
+        #[cfg(feature = "diagnostics")]
+        let dropping = std::time::Instant::now();
         Self::drop_noop(&mut spans);
+        #[cfg(feature = "diagnostics")]
+        let dropped = dropping.elapsed().as_micros() as u64;
         let width = if spans.len() > Self::REFRESH_PARALLEL_FILTER { Self::REFRESH_GROUP } else { 1 };
         let ahead = spans.len() > 1;
         if ahead {
@@ -9264,6 +9300,11 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
+        #[cfg(feature = "diagnostics")]
+        {
+            FLUSHES[4].fetch_add(dropped, Ordering::Relaxed);
+            FLUSHES[5].fetch_add(took.saturating_sub(dropped), Ordering::Relaxed);
+        }
         let copies = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
         let textures = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
         PREPARING[2].fetch_sub(textures, Ordering::Relaxed);
