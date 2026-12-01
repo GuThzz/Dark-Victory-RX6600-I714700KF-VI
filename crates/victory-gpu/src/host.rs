@@ -10208,7 +10208,7 @@ impl Meter {
             }
             let span = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| crate::texture::SPANS[i].swap(0, Ordering::Relaxed));
             if span[3] + span[4] != 0 {
-                let mib = |bytes: u64| bytes as f64 / 1_048_576.0 / frames as f64;
+                let mib = |bytes: u64| bytes as f64 / 1_048_576.0 / frames;
                 let per = |n: u64| n as f64 / frames;
                 tracing::info!(
                     "texture refreshes of write-watched memory per frame (VICTORY_TEXTURE_DIRTY_SPANS=1): {:.1} asking which levels, \
