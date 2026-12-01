@@ -1238,6 +1238,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// How many of its largest levels its host copy is made without for want
+    /// of card room ([`reduce_first`]; 0: all of them).
+    reduced: std::sync::atomic::AtomicU32,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1367,6 +1370,21 @@ pub(crate) fn want_level(this: This, first: u32) {
     };
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
+    }
+    // A copy made without its largest levels for want of room
+    // ([`reduce_first`]) keeps them out until the card has room again: until
+    // then the texture stays blurry rather than going back to waiting
+    // (nothing of it at all). (victory-amd 803a301.)
+    if r.host.reduced.load(Relaxed) > 0 {
+        if !LAST_ROOM.load(Relaxed) {
+            REDUCED_COUNTS[2].fetch_add(1, Relaxed);
+            return;
+        }
+        r.host.reduced.store(0, Relaxed);
+        let back = REDUCED_COUNTS[1].fetch_add(1, Relaxed) + 1;
+        if back == 1 || back.is_multiple_of(1000) {
+            tracing::info!(so_far = back, "the card has room again: held-back texture levels are asked for");
+        }
     }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
@@ -1594,6 +1612,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             if first != u32::MAX {
+                // Of what the views show, the levels the card can be given
+                // now: the largest ones left out while it had no room for
+                // them ([`reduce_first`], `want_level`).
+                let first = first.saturating_add(r.host.reduced.load(Relaxed));
                 base = base_level(&r.desc, first);
             }
         }
@@ -1696,6 +1718,105 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
+    let room = room_now(memory);
+    // For the copies made without their largest levels: `want_level`.
+    LAST_ROOM.store(room, std::sync::atomic::Ordering::Relaxed);
+    room
+}
+
+/// Whether the card had room for new textures the last time it was asked
+/// ([`room`]): starts true, as no copy has been refused yet.
+#[cfg(windows)]
+static LAST_ROOM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Since the start: first uploads marked to be made without their largest
+/// levels, copies given those levels back with room, and views that asked for
+/// levels while the card still had no room for them.
+#[cfg(windows)]
+pub(crate) static REDUCED_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// How many of a texture's largest levels a first host copy may leave out when
+/// the card has no room for it whole: on by default, and
+/// `VICTORY_PRESSURE_LEVELS=0` leaves the levels alone (and it goes on and off
+/// through a run with `VICTORY_AB` naming it),
+/// `VICTORY_PRESSURE_COUNT` says how many levels (2, of 1 to 4). A quarter of
+/// the bytes with one level left out, a sixteenth with two: blurry instead of
+/// black, and `want_level` gives the levels back once the card has room.
+/// (victory-amd 803a301, itself from VIctory-NVIDIA 873d00c: on 8 GiB cards the
+/// textures left waiting at the line were what showed as flickering or black
+/// vegetation.)
+#[cfg(windows)]
+pub(crate) fn pressure_levels() -> u32 {
+    if !crate::toggled!("VICTORY_PRESSURE_LEVELS") {
+        return 0;
+    }
+    static COUNT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("VICTORY_PRESSURE_COUNT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(2)
+            .clamp(1, 4)
+    })
+}
+
+/// The texture a slot shows is due an upload while the card has no room for it
+/// whole: mark it to be made without its `levels` largest levels, so that it
+/// shows blurred rather than nothing. `view` is the slot's view, `bytes` the
+/// title memory mapped for it and `frame` the frame the pass runs in. True when
+/// it was marked, which is what says the slot may go on to the upload; at most
+/// 48 MiB of such copies a frame, for the line they are asked at is asked by
+/// thousands of slots.
+#[cfg(windows)]
+pub(crate) fn reduce_first(view: &crate::descriptor::View, bytes: u64, frame: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let levels = pressure_levels();
+    // Buffers, and views of a whole texture or of another kind, are made as
+    // they always were: only the levels of a 2D texture are what the card can
+    // be without.
+    const TEXTURE_2D_VIEW: u32 = 4;
+    let crate::descriptor::View::Placed(false, placed, desc) = view else {
+        return false;
+    };
+    if levels == 0 || placed[0] == BUFFER || desc[1] != TEXTURE_2D_VIEW || !held_only() {
+        return false;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let Some(this) = texture_at(address, placed) else {
+        return false;
+    };
+    // Only a first upload: a texture whose host copy the card already has
+    // keeps its levels, and making it anew with fewer would take the card's
+    // memory twice over.
+    if made_copy(this).is_some() {
+        return false;
+    }
+    let small = (bytes >> (2 * levels)).max(1);
+    static SPENT: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+    let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        *spent = (frame, 0);
+    }
+    if spent.1 + small > 48 << 20 {
+        return false;
+    }
+    spent.1 += small;
+    drop(spent);
+    let was = REDUCED_COUNTS[0].fetch_add(1, Relaxed) + 1;
+    if was == 1 {
+        tracing::info!(
+            levels,
+            cap_mib = (48 << 20) >> 20,
+            "the card has no room for a texture whole: it is made without its largest levels instead of waiting"
+        );
+    }
+    resource(this).host.reduced.store(levels, Relaxed);
+    true
+}
+
+#[cfg(windows)]
+fn room_now(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2869,6 +2990,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            reduced: std::sync::atomic::AtomicU32::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

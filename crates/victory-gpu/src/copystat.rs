@@ -911,6 +911,14 @@ fn log_memory() {
             retired_descriptor_references, retired_descriptor_duplicates_coalesced) = crate::host::memory_owners();
         let budget = crate::memory_budget::last_sample();
         let ahead = crate::texture::ahead::usage(budget);
+        let backoff = crate::memory_budget::reclaim_backoff();
+        let reduced = crate::resource::REDUCED_COUNTS.each_ref().map(|count| count.load(Relaxed));
+        // The upload buffer pool: buffers made, reused and turned down since
+        // the start, and the bytes it holds now.
+        let uploads = crate::host::upload_spare_usage();
+        // Allocation failures: what says the pools are keeping what the run
+        // cannot afford, and the milliseconds left of it keeping nothing.
+        let risk = crate::memory_budget::allocation_risk();
         let [indexed_mapping_busy, indexed_source_unreadable, indexed_detile_failed, indexed_coverage_regressed] =
             crate::texture::INDEXED_PREPARATION.each_ref().map(|count| count.load(Relaxed));
         tracing::info!(
@@ -945,6 +953,13 @@ fn log_memory() {
             retired_other_objects = retired_objects.saturating_sub(retired_descriptor_references),
             system_pressure_limited = budget.system_limited, local_pressure_limited = budget.local_limited,
             staging_can_grow = budget.staging_can_grow(),
+            reclaim_backoff_ms = backoff[0], reclaim_futile_rounds = backoff[1],
+            reclaim_backoffs = backoff[2], reclaim_softened_samples = backoff[3],
+            allocations_failed = risk[0], keeping_risky_ms = risk[1],
+            textures_reduced_by_pressure = reduced[0], texture_levels_restored = reduced[1],
+            texture_level_growth_waited = reduced[2],
+            upload_buffers_made = uploads[0], upload_buffers_reused = uploads[1],
+            upload_buffers_not_kept = uploads[2], upload_spare_bytes = uploads[3],
             indexed_mapping_busy, indexed_source_unreadable, indexed_detile_failed, indexed_coverage_regressed,
             ahead_pending = ahead.pending, ahead_pending_bytes = ahead.pending_bytes,
             ahead_oldest_pending_us = ahead.oldest_us, ahead_completed = ahead.completed,

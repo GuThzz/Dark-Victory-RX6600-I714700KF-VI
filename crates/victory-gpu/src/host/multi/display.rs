@@ -6,7 +6,6 @@ use std::sync::{Arc, Condvar};
 use std::thread::JoinHandle;
 
 const SETS: usize = 2;
-const IMAGES: usize = 3;
 
 struct Surfaces([ID3D12Resource; IMAGES]);
 // SAFETY: D3D12 resources are free-threaded. A packet crosses queues in
@@ -18,6 +17,10 @@ struct Packet {
     rendered: u64,
     generated: usize,
     period: Duration,
+    /// Which refresh of the interval each image waits for, from [`super::cadence`].
+    offsets: [u32; IMAGES],
+    /// One refresh of the panel.
+    retrace: Duration,
     queued: Instant,
 }
 
@@ -40,6 +43,9 @@ pub(in crate::host) struct Output {
     shared: Arc<Shared>,
     pub(super) generated: usize,
     pub(super) period: Duration,
+    /// The refresh of the panel each image is shown at, from [`super::cadence`].
+    pub(super) offsets: [u32; IMAGES],
+    pub(super) retrace: Duration,
 }
 
 impl Output {
@@ -54,7 +60,9 @@ impl Output {
     pub(in crate::host) fn publish(mut self, rendered: u64) {
         let packet = Packet {
             surfaces: self.surfaces.take().expect("an output owns its set"),
-            rendered, generated: self.generated, period: self.period, queued: Instant::now(),
+            rendered, generated: self.generated, period: self.period,
+            offsets: self.offsets, retrace: self.retrace,
+            queued: Instant::now(),
         };
         let mut box_ = self.shared.mailbox.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(older) = box_.pending.replace(packet) {
@@ -87,9 +95,10 @@ impl Display {
         {
             let mut box_ = shared.mailbox.lock().unwrap_or_else(|error| error.into_inner());
             for _ in 0..SETS {
+                // One surface per image of a packet, the rendered frame last.
                 box_.free.push(Surfaces([
                     surface(&host.device, size, format)?, surface(&host.device, size, format)?,
-                    surface(&host.device, size, format)?,
+                    surface(&host.device, size, format)?, surface(&host.device, size, format)?,
                 ]));
             }
         }
@@ -115,7 +124,10 @@ impl Display {
             box_.dropped += 1;
             Some(older.surfaces)
         })?;
-        Some(Output { surfaces: Some(surfaces), shared: self.shared.clone(), generated: 0, period: Duration::ZERO })
+        Some(Output {
+            surfaces: Some(surfaces), shared: self.shared.clone(), generated: 0,
+            period: Duration::ZERO, offsets: [0; IMAGES], retrace: Duration::ZERO,
+        })
     }
 }
 
@@ -222,13 +234,17 @@ impl Worker {
     fn show(&mut self, packet: &Packet) -> windows::core::Result<()> {
         let now = Instant::now();
         let mut count = packet.generated;
-        if packet.queued.elapsed() > packet.period && count != 0 {
+        if count != 0 && packet.queued.elapsed() > packet.period {
             self.skipped += count as u64;
             count = 0;
         }
-        let spacing = if count == 0 { Duration::ZERO } else { packet.period / (count as u32 + 1) };
-        let first = self.previous_real.map_or(now, |at| now.max(at + spacing));
-        let deadlines = deadlines(first, spacing, count);
+        // Every image waits its own number of refreshes, and those refreshes
+        // were spread over the interval: no two images of a packet are ever
+        // queued for one refresh and the rendered frame is not left holding the
+        // panel alone while the next one is already on its way.
+        let retrace = packet.retrace;
+        let first = self.previous_real.map_or(now, |at| now.max(at + retrace));
+        let deadlines = deadlines(first, retrace, &packet.offsets, count);
         for (i, &due) in deadlines.iter().take(count + 1).enumerate() {
             if !self.wait_until(due) {
                 return Ok(());
@@ -236,7 +252,13 @@ impl Worker {
             let late = due.elapsed();
             self.worst_late_us = self.worst_late_us.max(late.as_micros() as u64);
             let real = i == count;
-            if !real && late > spacing / 2 {
+            // An image that is late by half of what it was given would only
+            // crowd the one after it, so the interval is let pass instead. The
+            // rendered frame has nothing after it in this packet.
+            let room = packet.offsets.get(i + 1).map_or(retrace, |&next| {
+                retrace * (next.saturating_sub(packet.offsets[i])).max(1)
+            });
+            if !real && late > room / 2 {
                 self.skipped += 1;
                 continue;
             }
@@ -318,8 +340,8 @@ impl Drop for Worker {
     }
 }
 
-fn deadlines(first: Instant, spacing: Duration, count: usize) -> [Instant; IMAGES] {
-    std::array::from_fn(|index| first + spacing * index.min(count) as u32)
+fn deadlines(first: Instant, retrace: Duration, offsets: &[u32; IMAGES], count: usize) -> [Instant; IMAGES] {
+    std::array::from_fn(|index| first + retrace * offsets[index.min(count)])
 }
 
 #[cfg(test)]
@@ -329,8 +351,10 @@ mod tests {
     #[test]
     fn three_presents_can_span_more_than_twelve_refreshes() {
         let first = Instant::now();
-        let at = deadlines(first, Duration::from_millis(36), 2);
-        assert_eq!(at[1] - at[0], Duration::from_millis(36));
-        assert_eq!(at[2] - at[0], Duration::from_millis(72));
+        let at = deadlines(first, Duration::from_millis(17), &[0, 2, 4, 0], 2);
+        assert_eq!(at[1] - at[0], Duration::from_millis(34));
+        assert_eq!(at[2] - at[0], Duration::from_millis(68));
+        // Nothing past the last image of the packet is scheduled.
+        assert_eq!(at[3], at[2]);
     }
 }

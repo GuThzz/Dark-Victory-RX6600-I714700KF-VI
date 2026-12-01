@@ -77,7 +77,11 @@ fn reclaim_step(budget: crate::memory_budget::Budget) -> bool {
     let textures = spares(budget.video, crate::host::keep_freed() && !budget.local_limited, headroom);
     let (texture_releases, more_textures) = lock(&TEXTURES).maintain(now(), textures);
     SPARES.store(textures, Ordering::Relaxed);
-    let staging = if budget.staging_can_grow() { staging_spares(headroom) } else { 0 };
+    let staging = if budget.staging_can_grow() {
+        staging_spares(headroom)
+    } else {
+        warm_staging(headroom)
+    };
     let (staging_releases, more_staging) = lock(&STAGING).maintain(now(), staging);
     // COM releases, including any driver synchronization, happen without a pool lock.
     drop((texture_releases, staging_releases));
@@ -89,6 +93,27 @@ fn staging_spares(headroom: Option<u64>) -> usize {
         Some(bytes) if bytes < 768 << 20 => 0,
         Some(bytes) if bytes < 2 << 30 => 1,
         _ => STAGING_KEPT,
+    }
+}
+
+/// The staging blocks to keep while the PC's memory is short
+/// ([`crate::memory_budget::Budget::staging_can_grow`] says it is): one warm
+/// rather than none. Giving them all back is what made the pressure worse,
+/// not better (victory-amd eb7ca47, where emptying the upload pools under
+/// host pressure meant ~330 committed buffers a second made anew for as long
+/// as it held — the same committed memory leaving and coming back, in the
+/// pages written out and in the allocation calls of the frames that needed
+/// them most). A block is 64 MiB, and the copies the title fills need one
+/// every frame, so one kept is the least that saves a making.
+/// `VICTORY_SPARE_PRESSURE=0`: all of them given back, as before.
+fn warm_staging(headroom: Option<u64>) -> usize {
+    if !crate::toggled!("VICTORY_SPARE_PRESSURE") || crate::memory_budget::keeping_is_risky() {
+        return 0;
+    }
+    match headroom {
+        // With less than 768 MiB left the block is not ours to keep.
+        Some(bytes) if bytes < 768 << 20 => 0,
+        _ => 1,
     }
 }
 

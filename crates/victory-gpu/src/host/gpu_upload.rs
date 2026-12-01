@@ -265,9 +265,208 @@ pub(super) fn log() {
     }
 }
 
+/// A list's upload buffer, with the mapping it was made with: `usize` rather
+/// than a pointer so that the pool of them can be a static.
+pub(super) struct Upload {
+    pub(super) buffer: ID3D12Resource,
+    data: usize,
+    /// The bytes it was made with, which is at least what was asked and what
+    /// the pool counts: the list may use all of it.
+    pub(super) size: u64,
+    /// Whether the card writes it (`Host::shared_buffer`), which is a
+    /// different heap than the CPU's upload one.
+    shared: bool,
+}
+
+impl Upload {
+    /// The CPU pointer the list fills.
+    pub(super) fn at(&self) -> *mut u8 {
+        self.data as *mut u8
+    }
+}
+
+/// The most bytes of one kept upload buffer: bigger ones are the texture
+/// pool's staging to reuse (`crate::pool::staging`), and holding a few large
+/// ones is what the memory is short of.
+const UPLOAD_SPARE_MAX_ONE: u64 = 32 << 20;
+/// The most bytes of them kept while no list holds any, and half of it while
+/// the PC's memory is short.
+const UPLOAD_SPARE: u64 = 128 << 20;
+
+/// Upload buffers no list holds, and their bytes.
+static SPARED: Mutex<Vec<Upload>> = Mutex::new(Vec::new());
+static SPARED_BYTES: AtomicU64 = AtomicU64::new(0);
+// Upload buffers made, taken from the pool, and given back and not kept.
+static SPARE_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether a buffer of `size` bytes left by a list is kept for the next one:
+/// the pool has `budget` bytes in all, `kept` of them used, and the buffer has
+/// `held` owners. One a descriptor slot, a held submission or another list
+/// still holds is never kept: the next list would write under whoever reads it
+/// (victory-amd #13, where the buffer was pooled while held twice and the run
+/// lost the device with it).
+fn upload_is_spare(size: u64, budget: u64, kept: u64, held: u32) -> bool {
+    budget != 0
+        && size <= UPLOAD_SPARE_MAX_ONE
+        && kept.saturating_add(size) <= budget
+        && held == 1
+}
+
+/// The bytes a buffer of `size` asked for is made with: powers of two up to
+/// 1 MiB and MiB steps above it, so that the next list's ask finds the same
+/// buffer again.
+fn upload_alloc_size(size: u64) -> u64 {
+    let size = size.max(4096);
+    if size <= 1 << 20 {
+        size.next_power_of_two()
+    } else {
+        size.next_multiple_of(1 << 20)
+    }
+}
+
+/// The bytes of upload buffers to keep while no list holds them: kept by
+/// default, and `VICTORY_UPLOAD_POOL=0` gives them back
+/// (`VICTORY_UPLOAD_SPARE_MB` sets the bytes instead, 0: none), then up to
+/// [`UPLOAD_SPARE`], half of it with less than 2 GiB of headroom, none with
+/// less than 256 MiB and none for two seconds after an allocation failed — the
+/// buffers the run could not make are not the ones it should be holding for
+/// later.
+///
+/// Before, every list made its upload buffers anew and freed them at its reset
+/// — hundreds of committed buffers a second while the world streamed, which is
+/// what kept commit headroom low enough for the trimming to latch on (the loop
+/// victory-amd ecd57c1 and eb7ca47 broke).
+pub(super) fn spare_budget() -> u64 {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(mb) = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    }) {
+        return mb << 20;
+    }
+    if !crate::toggled!("VICTORY_UPLOAD_POOL") || crate::memory_budget::keeping_is_risky() {
+        return 0;
+    }
+    match crate::memory_budget::last_sample().system_headroom() {
+        Some(bytes) if bytes < 256 << 20 => 0,
+        Some(bytes) if bytes < 2 << 30 => UPLOAD_SPARE / 2,
+        _ => UPLOAD_SPARE,
+    }
+}
+
+/// An upload buffer of at least `size` bytes, for a list: a kept one
+/// ([`spare_budget`]) or a new one of [`upload_alloc_size`] bytes.
+pub(super) fn take_upload(host: &Host, size: u64, shared: bool) -> Option<Upload> {
+    if spare_budget() != 0 {
+        let mut spares = SPARED.lock().unwrap_or_else(|e| e.into_inner());
+        // The smallest that fits, and none much bigger: a 4 KiB ask should not
+        // spend a 4 MiB buffer a large upload needs.
+        let max_fit = size.saturating_mul(2).max(256 << 10);
+        let found = spares.iter().position(|u| u.shared == shared && u.size >= size && u.size <= max_fit);
+        if let Some(at) = found {
+            let kept = spares.swap_remove(at);
+            SPARED_BYTES.fetch_sub(kept.size, Ordering::Relaxed);
+            SPARE_STATS[1].fetch_add(1, Ordering::Relaxed);
+            return Some(kept);
+        }
+    }
+    let alloc = upload_alloc_size(size);
+    let (buffer, data) = if shared { host.shared_buffer(alloc)? } else { host.upload_buffer(alloc)? };
+    name(&buffer, || format!("list upload {alloc:#x}"));
+    SPARE_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some(Upload { buffer, data: data as usize, size: alloc, shared })
+}
+
+/// A list is done with `uploads` (its submission ran and it was reset, or it
+/// was dropped): kept for the next list, or freed.
+pub(super) fn give_uploads(uploads: Vec<Upload>) {
+    if uploads.is_empty() {
+        return;
+    }
+    let budget = spare_budget();
+    let mut freed = Vec::new();
+    {
+        let mut spares = SPARED.lock().unwrap_or_else(|e| e.into_inner());
+        for upload in uploads {
+            // (Read past the interface's own: what keeps it is the question
+            // of whether anyone else is still looking at its bytes.)
+            let held = references(&upload.buffer);
+            let bytes = SPARED_BYTES.load(Ordering::Relaxed);
+            if upload_is_spare(upload.size, budget, bytes, held) {
+                SPARED_BYTES.fetch_add(upload.size, Ordering::Relaxed);
+                spares.push(upload);
+            } else {
+                SPARE_STATS[2].fetch_add(1, Ordering::Relaxed);
+                freed.push(upload);
+            }
+        }
+    }
+    // COM releases, outside the pool's lock.
+    drop(freed);
+}
+
+/// Gives kept upload buffers back beyond `budget`: what the sweep does while
+/// the PC's memory is short, so that the pool shrinks without waiting for a
+/// list to hand one back.
+pub(super) fn trim_spares(budget: u64) {
+    let gone = {
+        let mut spares = SPARED.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = SPARED_BYTES.load(Ordering::Relaxed);
+        if spares.is_empty() || bytes <= budget {
+            return;
+        }
+        let mut n = 0;
+        let mut left = bytes;
+        while n < spares.len() && left > budget {
+            left = left.saturating_sub(spares[n].size);
+            n += 1;
+        }
+        SPARED_BYTES.store(left, Ordering::Relaxed);
+        spares.drain(..n).collect::<Vec<_>>()
+    };
+    drop(gone);
+}
+
+/// For the memory line: upload buffers made since the start, taken from the
+/// pool, given back and not kept, and the bytes kept now.
+#[cfg(feature = "diagnostics")]
+pub(super) fn spare_stats() -> [u64; 4] {
+    [
+        SPARE_STATS[0].load(Ordering::Relaxed),
+        SPARE_STATS[1].load(Ordering::Relaxed),
+        SPARE_STATS[2].load(Ordering::Relaxed),
+        SPARED_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spare_uploads_are_kept_only_within_their_budget() {
+        let mib = 1 << 20;
+        // Nothing is kept until the pool is asked for (budget 0), nor past its
+        // bytes, nor one something else still holds.
+        assert!(!upload_is_spare(4096, 0, 0, 1));
+        assert!(upload_is_spare(4096, 128 * mib, 0, 1));
+        assert!(!upload_is_spare(4096, 128 * mib, 128 * mib, 1));
+        assert!(!upload_is_spare(4 * mib, 2 * mib, 0, 1));
+        assert!(!upload_is_spare(64 * mib, 128 * mib, 0, 1), "bigger than one may be");
+        assert!(!upload_is_spare(4096, 128 * mib, 0, 2), "a slot holds it");
+        assert!(upload_is_spare(1, 128 * mib, 128 * mib - 1, 1), "the last byte of the budget");
+    }
+
+    #[test]
+    fn spare_uploads_round_up_to_sizes_that_get_reused() {
+        assert_eq!(upload_alloc_size(0), 4096);
+        assert_eq!(upload_alloc_size(100), 4096, "a buffer's minimum");
+        assert_eq!(upload_alloc_size(5000), 8192);
+        assert_eq!(upload_alloc_size(1 << 20), 1 << 20);
+        assert_eq!(upload_alloc_size((1 << 20) + 1), 2 << 20);
+        assert_eq!(upload_alloc_size(3 << 20), 3 << 20);
+    }
 
     #[test]
     fn local_budget_reserves_streaming_headroom() {

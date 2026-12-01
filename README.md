@@ -56,6 +56,40 @@ off was the faster arm in two isolated A/B, ~19–22% µs/draw better). This is 
 validated stable baseline; `VICTORY_LIST_VIEWS` was left at its default (isolated A/B
 was a median-vs-tail trade, not a clean win).
 
+The December 1, 2026 playtest is the **validated stable base**: 33 minutes in the
+map at 1920×1080 borderless, Series S, FSR 4 Quality, FidelityFX frame generation
+at 2× through the SDK's own swap-chain proxy, the title's middle quality preset
+applied, `VICTORY_PRESSURE_COUNT=1`, and `VICTORY_LOG=off` so nothing was
+measured inside the frame loop. No crash, no device removal, and the picture was
+kept on sight rather than on a number.
+
+What that run changed is how the title's settings get applied, rather than which
+switches are on. `scripts/set-quality-graphics.ps1` printed the settings it
+intended to raise and never wrote them (no `SetAttribute` call anywhere), so every
+Full HD run before it had been played at Ultra Low: preset 0, `manualMipBias`
+−0.5, `lodScale` 0.85, no sharpening, no high-detail vehicles. The script now
+writes and verifies 27 keys, and the profile it writes is the middle preset with
+the detail that is cheap next to frame generation raised: `lodScale` 1.2,
+`manualMipBias` 0, `ssroSampleCount` 2, `vehicleHDCount` 2, `anisotropicFiltering`
+2, 512×256 water reflections, a 60 FPS ceiling, and the title's own full-screen
+sharpen left off because two sharpening stages put the edge ringing back that
+reads as pixelation. Two more things came out of the same look. The Series X
+profile used to lose every promoted lever and the whole FidelityFX block, because
+the launcher gated its speed profile on `-ConsoleProfile series-s`; it is gated on
+`-Native`/`-Safe` now, since nothing in the runtime depends on the console except
+the memory figure and the device type the title is told about. And the title's own
+request is a 1280×720 render presented as 1920×1080 (`ffx: upscale context on the
+host GPU render=[1280, 720] upscale=[1920, 1080]`), which no key in the settings
+file changes — `graphics/fsrQuality=0` is the least-upscaled stop its menu
+offers — so the picture stays an enlargement of a smaller render until that scale
+is patched at the source.
+
+Memory under that profile was sampled outside the game every 5 s and plateaued
+instead of climbing: about 14 GiB resident, about 21.7 GiB private, about 3.3 GiB
+of physical RAM free by the end. That is the four promoted donor levers doing what
+they were ported for, and the reason the Full HD profile copies textures with one
+mipmap level left out rather than two.
+
 Frame generation requires the signed AMD FidelityFX SDK 2.4 directory: when
 calling the low-level `_play-perf-lab.ps1` launcher directly, pass
 `VICTORY_FFX_DIR` in `-More`; `scripts\play.ps1 -FidelityFxDir <path>` sets it for
@@ -137,11 +171,21 @@ and partial texture uploads. This is the tested pacing and streaming baseline
 from November 29, 2026. It leaves GPU keep-awake off and requests FSR 4 with 2×
 frame generation when the signed AMD SDK 2.4 is available. Pass the session's
 settings XML under the configured
-`data_dir` with `-SettingsFile` to apply Ultra Low graphics and FSR Quality. Pass
+`data_dir` with `-SettingsFile` to apply Ultra Low graphics and FSR Quality. For
+the stable base instead, leave `-SettingsFile` out and raise the session file
+once beforehand:
+
+```powershell
+.\scripts\set-quality-graphics.ps1 -SettingsFile '<path-to-session-settings.xml>'
+```
+
+Pass
 `-FidelityFxDir <path-to-signedbin>` to select your SDK installation.
 `-Native` selects the original path, `-NoFrameGeneration` keeps
 FidelityFX upscaling active, and `-Windowed` opens a window up to 1600×900.
-See [the FidelityFX setup](docs/fidelityfx.md).
+`-ConsoleProfile series-x` changes only what the title is told about the machine;
+the levers and the upscaler stay the same. See
+[the FidelityFX setup](docs/fidelityfx.md).
 
 For the Dark Full HD/fullscreen profile:
 

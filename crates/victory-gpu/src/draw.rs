@@ -2617,7 +2617,16 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // Or, a first upload, made without its largest level or two: a
+                // quarter or a sixteenth of the bytes, blurry instead of black
+                // until the card has room (`VICTORY_PRESSURE_LEVELS`, and
+                // `resource::want_level` gives the levels back). 48 MiB of such
+                // copies a frame at most. (victory-amd 803a301.)
+                let reduced = !has_its_texture
+                    && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| {
+                        crate::resource::reduce_first(&view, there.unwrap_or(0), frame)
+                    });
+                if !has_its_texture && !reduced {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds

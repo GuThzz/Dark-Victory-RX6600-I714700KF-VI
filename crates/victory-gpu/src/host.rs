@@ -449,11 +449,25 @@ fn sweep(paced: bool) {
     let includes = |step| part.is_none_or(|part| part == step);
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
+    // What a round of trimming gives back, which is what says whether it was
+    // worth doing at all ([`crate::memory_budget::note_reclaim`]). A paced
+    // sweep runs one part of eight, so the round is measured from its first
+    // part to its last.
+    static ROUND: AtomicU64 = AtomicU64::new(crate::memory_budget::ROUND_OPEN);
+    let headroom_before = ram_headroom().unwrap_or(u64::MAX);
+    if !paced || part == Some(0) {
+        ROUND.store(headroom_before, Ordering::Relaxed);
+    }
     if includes(0) {
         crate::pool::room(budget);
+        // (The scratch pool follows the memory down: `spare_most`.)
+        trim_spare_chunks(spare_most());
     }
     if includes(1) {
         gpu_upload::trim(budget.video, headroom);
+        // (The kept upload buffers follow the memory down, and only as far as
+        // the pool still saves the next list a making: `gpu_upload`).
+        gpu_upload::trim_spares(gpu_upload::spare_budget());
         send::trim_spare(headroom);
     }
     if includes(2) {
@@ -473,6 +487,10 @@ fn sweep(paced: bool) {
     }
     if includes(7) {
         crate::resource::let_go_idle(budget, paced);
+    }
+    if !paced || part == Some(7) {
+        let since = ROUND.swap(crate::memory_budget::ROUND_OPEN, Ordering::Relaxed);
+        crate::memory_budget::note_reclaim(since, ram_headroom().unwrap_or(u64::MAX));
     }
     #[cfg(feature = "diagnostics")]
     if paced && began.elapsed() >= std::time::Duration::from_millis(8) {
@@ -576,6 +594,14 @@ pub(crate) fn memory_owners() -> (u64, u64, usize, usize, u64, usize, u64) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn local_upload_bytes() -> u64 {
     gpu_upload::allocated_bytes()
+}
+
+/// For the memory line: a list's upload buffers made since the start, taken
+/// from the pool, given back and not kept, and the bytes the pool holds now
+/// ([`gpu_upload`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn upload_spare_usage() -> [u64; 4] {
+    gpu_upload::spare_stats()
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -2484,6 +2510,58 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// The bytes of scratch chunks to keep while no list holds them: the GiB of
+/// them [`keep_freed`] says to hold, less what the pool was asked for, and
+/// only [`SPARE_MOST`] while the PC's memory is short — which is what says
+/// those chunks are committed bytes the run cannot afford (victory-amd
+/// eb7ca47, where keeping 1 GiB of scratch through pressure cost the buffers
+/// it was made of twice over, in the pages moved out and in the remaking).
+/// An allocation that just failed counts as short the same way: the memory
+/// the run cannot get is not memory it should be caching. Never down to none,
+/// though: given-back pages are where a shader reading past its view faults
+/// the device ([`keep_freed`]).
+/// `VICTORY_SCRATCH_SPARE_MB` sets the bytes instead (0: none kept).
+fn spare_most() -> u64 {
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(mb) = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_SCRATCH_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    }) {
+        return mb << 20;
+    }
+    let short = crate::toggled!("VICTORY_SPARE_PRESSURE")
+        && (crate::memory_budget::host_short() || crate::memory_budget::keeping_is_risky());
+    if keep_freed() && !short { SPARE_KEPT } else { SPARE_MOST }
+}
+
+/// Gives back kept scratch chunks beyond `keep`, oldest first: what the pool
+/// holds is only what the next lists are expected to ask for, and the sweep
+/// says how much that is worth now.
+fn trim_spare_chunks(keep: u64) {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.bytes <= keep || spare.kept.is_empty() {
+        return;
+    }
+    let mut n = 0;
+    let mut left = spare.bytes;
+    while n < spare.kept.len() && left > keep {
+        left -= spare.kept[n].1;
+        n += 1;
+    }
+    let gone: Vec<Chunk> = spare.kept.drain(..n).map(|(chunk, size)| {
+        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+        chunk
+    }).collect();
+    spare.bytes = left;
+    drop(spare);
+    // Freed without the lock.
+    drop(gone);
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -2516,7 +2594,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, if keep_freed() { SPARE_KEPT } else { SPARE_MOST })
+                spare.give(chunk, size, spare_most())
             } else {
                 Some(chunk)
             };
@@ -2811,7 +2889,7 @@ struct Deferred {
     /// Stable buffer dependencies of this recording. Never contains a
     /// snapshot of title bytes, descriptor contents or current GPU ownership.
     recorded_buffers: Option<RecordedBuffers>,
-    uploads: Vec<ID3D12Resource>,
+    uploads: Vec<gpu_upload::Upload>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -2862,7 +2940,10 @@ struct Deferred {
 
 impl Deferred {
     /// Empties a recording without discarding the capacity its collections
-    /// built up. Uploads have finished and are released exactly as in `Drop`.
+    /// built up. Uploads have finished and are released exactly as in `Drop`:
+    /// the records that hold another reference to them go first, or the pool
+    /// turns them down as still held and the next list makes one anew
+    /// (victory-amd #13, `ecd57c1`).
     fn clear(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -2871,7 +2952,6 @@ impl Deferred {
         self.recorded_buffers = None;
         self.texture_uploads.clear();
         self.texture_upload_pieces.clear();
-        self.uploads.clear();
         self.upload_bytes = 0;
         self.kept.clear();
         self.descriptor_heaps.clear();
@@ -2886,15 +2966,18 @@ impl Deferred {
         self.texture_backs.clear();
         self.budget_zeroed = false;
         self.indirect_readable = 0;
+        // What the list was made its uploads for goes back to the pool, for
+        // the next list to take again ([`gpu_upload::give_uploads`]).
+        gpu_upload::give_uploads(std::mem::take(&mut self.uploads));
     }
 
-    /// Holds `buffer` (`size` bytes of upload memory) until the list is
-    /// reset.
-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+    /// Holds `upload` until the list is reset: its bytes are counted in
+    /// [`ALIVE`], and the buffer itself goes back to the pool then.
+    fn hold_upload(&mut self, upload: gpu_upload::Upload) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
-        ALIVE[7].fetch_add(size, Ordering::Relaxed);
-        self.upload_bytes += size;
-        self.uploads.push(buffer);
+        ALIVE[7].fetch_add(upload.size, Ordering::Relaxed);
+        self.upload_bytes += upload.size;
+        self.uploads.push(upload);
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -2949,8 +3032,12 @@ fn cover_refresh(ranges: &[(usize, usize)], address: usize, len: usize) -> (usiz
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
-        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        // Exactly the release of a list reset, in its order: what might name an
+        // upload buffer besides the list goes first, and the buffers are handed
+        // back last. A buffer left with two owners is turned down by the pool
+        // and freed instead of reused, and the fields would drop only after
+        // this returns (victory-amd #13, `ecd57c1`).
+        self.clear();
     }
 }
 
@@ -8055,20 +8142,21 @@ impl HostList {
             self.deferred().texture_upload_pieces.push(piece);
             return Some((buffer, at, data));
         }
-        let (buffer, data) = host.upload_buffer(bytes)?;
-        self.deferred().hold_upload(buffer.clone(), bytes);
+        let upload = gpu_upload::take_upload(host, bytes, false)?;
+        let (buffer, data) = (upload.buffer.clone(), upload.at());
+        self.deferred().hold_upload(upload);
         Some((buffer, 0, data))
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset: taken from [`gpu_upload`]'s pool when one is there, so that a
+    /// list streaming uploads is not making and mapping and freeing a
+    /// committed buffer for each of them.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let upload = gpu_upload::take_upload(host, size, card_steps::stage() > 1)?;
+        let (buffer, data) = (upload.buffer.clone(), upload.at());
+        self.deferred().hold_upload(upload);
         Some((buffer, data))
     }
 
@@ -8096,9 +8184,9 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
-            name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
+            let upload = gpu_upload::take_upload(host, len, false)?;
+            let (buffer, data) = (upload.buffer.clone(), upload.at());
+            self.deferred().hold_upload(upload);
             return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
@@ -9932,6 +10020,7 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no upload buffer");
+                crate::memory_budget::note_allocation_failed();
                 None
             }
         }
@@ -11121,6 +11210,7 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
+                crate::memory_budget::note_allocation_failed();
                 None
             }
         }

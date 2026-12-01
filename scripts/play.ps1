@@ -2,7 +2,7 @@
 #   scripts\play.ps1 -Exe <path of your own copy's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
-# -Build        diag or release; Series S prefers the validated target/fg-paced build
+# -Build        diag or release; the speed profile prefers the validated target/fg-paced build
 # -Fullscreen   request DXGI exclusive fullscreen
 # -Windowed     use a decorated window up to 1600x900
 # -Native       use the original presentation and upscaling path
@@ -12,6 +12,13 @@
 # -SettingsFile apply Ultra Low and FSR Quality to the supplied session settings.xml
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
+#
+# -ConsoleProfile is what the console says about itself and nothing more: the
+# memory figure the title is given, the model name in its analytics, and the
+# device type it reads (0x64 for a Series X, 0x60 for a Series S). It decides no
+# optimization of ours: which of the promoted levers, the upscaler and the frame
+# generation run is decided by -Native and -Safe alone, so a Series X run keeps
+# all of them and only sees a bigger machine (and a title that may use it).
 param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
@@ -29,19 +36,17 @@ param(
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{}
 )
-$performanceProfile = !$Native -and !$Safe -and $ConsoleProfile -eq 'series-s'
+$performanceProfile = !$Native -and !$Safe
 $settings = @{
     VICTORY_DISPLAY_MODE = '1920x1080'
-    VICTORY_BORDERLESS = if ($Fullscreen -or $Windowed -or $ConsoleProfile -ne 'series-s') { '0' } else { '1' }
+    VICTORY_BORDERLESS = if ($Fullscreen -or $Windowed) { '0' } else { '1' }
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
 }
 if (!$performanceProfile) { $settings.VICTORY_AMBIENT_HISTORY_LIMIT = '0' }
-if ($Windowed -or ($ConsoleProfile -ne 'series-s' -and !$Fullscreen)) {
-    $settings.VICTORY_WINDOW_MAX = '1600x900'
-}
+if ($Windowed) { $settings.VICTORY_WINDOW_MAX = '1600x900' }
 if ($Safe) {
     $settings.VICTORY_GPU_UPLOAD_CONSTANTS = '0'
     $settings.VICTORY_UNDER_WIDE = '0'
@@ -49,12 +54,10 @@ if ($Safe) {
 } else {
     $settings.VICTORY_JOIN_PARTS = '4'
     $settings.VICTORY_TEXTURE_STAGE_MS = '16'
-    if ($ConsoleProfile -eq 'series-s') {
-        $settings.VICTORY_PORT_DESCRIPTORS = '1'
-        $settings.VICTORY_PORT_GUARD = '1'
-        $settings.VICTORY_PORT_JOURNAL = '1'
-        $settings.VICTORY_PORT_CONSTANTS = '1'
-    }
+    $settings.VICTORY_PORT_DESCRIPTORS = '1'
+    $settings.VICTORY_PORT_GUARD = '1'
+    $settings.VICTORY_PORT_JOURNAL = '1'
+    $settings.VICTORY_PORT_CONSTANTS = '1'
 }
 if ($Fullscreen) { $settings.VICTORY_FULLSCREEN = '1' }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
@@ -135,7 +138,13 @@ if ($PrepareOnly) {
         upscaler = $settings.VICTORY_FFX_UPSCALER
         sdk = $settings.VICTORY_FFX_DIR
         frame_generation = $settings.VICTORY_FRAMEGEN -eq '1'
-        frame_generation_multiplier_requested = $(if ($settings.VICTORY_FRAMEGEN -eq '1') { if ($settings.VICTORY_FRAMEGEN_MULTIPLIER -eq '3') { 3 } else { 2 } })
+        frame_generation_multiplier_requested = $(if ($settings.VICTORY_FRAMEGEN -eq '1') {
+            # Say the number that was asked for. The runtime hands the panel to its
+            # own presenter only for 3 and 4 and leaves FidelityFX the single
+            # generated frame for anything else, so 4 used to be reported as 2.
+            $asked = "$($settings.VICTORY_FRAMEGEN_MULTIPLIER)"
+            if ($asked -match '^[34]$') { [int]$asked } else { 2 }
+        } else { $null })
         card_awake = $settings.VICTORY_CARD_AWAKE
         warm_shaders = [bool]$WarmShaders
         display_mode = $settings.VICTORY_DISPLAY_MODE

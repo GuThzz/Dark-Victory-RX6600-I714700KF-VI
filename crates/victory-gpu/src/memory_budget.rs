@@ -2,9 +2,141 @@
 //! headroom and hysteresis; the OS remains the owner of residency.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 const MIB: u64 = 1 << 20;
+
+/// Below this much commit headroom a reclaim is wanted even right after one
+/// that gave nothing back: the backoff never rides out a real shortage.
+const FLOOR_HEADROOM_BYTES: u64 = 256 * MIB;
+/// A round of trimming that gave back less than this was for nothing.
+const FUTILE_RECLAIM_BYTES: u64 = 128 * MIB;
+/// Rounds of nothing in a row before low headroom alone stops being an
+/// emergency, and for how long it stops being one. Without it a PC whose
+/// commit settles just under the floor trims every pool every 125 ms, gets a
+/// few megabytes back each time and has to make the resources again: the
+/// emergency is the loop, not the shortage (victory-amd ecd57c1, where
+/// holding commit at 2.3 GiB turned 10.5 fps into 24.4).
+const FUTILE_ROUNDS: u8 = 3;
+const FUTILE_BACKOFF_MS: u64 = 10_000;
+
+/// Until this many milliseconds of [`crate::host::now_ms`]: headroom alone is
+/// not an emergency, and since the start: rounds judged futile, backoffs
+/// begun, and samples the backoff softened.
+static FUTILE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Where a reclaim round began, for what a paced sweep's parts freed
+/// together ([`crate::host::sweep`] sets it at the round's first part).
+pub(crate) const ROUND_OPEN: u64 = u64::MAX;
+
+/// Whether the backoff is on: it is, unless its variable says `0`, and on and
+/// off through a run with `VICTORY_AB` naming it.
+fn backing_off_asked() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled!("VICTORY_FUTILE_RECLAIM")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Whether a futile reclaim lets headroom alone stand down.
+fn backing_off() -> bool {
+    backing_off_asked() && crate::host::now_ms() < FUTILE[0].load(Relaxed)
+}
+
+/// Whether the PC's memory is short enough to trim for: physical RAM or
+/// commit headroom under its floor. A reclaim round that has just given
+/// nothing back (`futile`) lets commit alone stand down while it stays above
+/// [`FLOOR_HEADROOM_BYTES`]: a physical shortage needs relief whatever a
+/// round freed, and so does a commit that is really running out.
+fn limited_by(physical: u64, commit: u64, phys_floor: u64, commit_floor: u64, futile: bool) -> bool {
+    physical < phys_floor || (commit < commit_floor && !(futile && commit >= FLOOR_HEADROOM_BYTES))
+}
+
+/// Whether the PC's memory is under its floors right now, softened or not:
+/// what says a round of trimming was asked for by pressure.
+fn short_of_floors() -> bool {
+    crate::host::system_memory_available().is_some_and(|[physical, commit]| {
+        physical < 384 * MIB || commit < 640 * MIB
+    })
+}
+
+/// What a round of trimming gave back, and the backoff it earned: `before`
+/// and `after` are the headroom at its ends (`u64::MAX`: not sampled).
+///
+/// Only a round that pressure asked for can prove itself futile: a quiet one
+/// releases what its timers happen to have retired.
+pub(crate) fn note_reclaim(before: u64, after: u64) {
+    if !backing_off_asked() || before == ROUND_OPEN || before == u64::MAX || after == u64::MAX || !short_of_floors() {
+        FUTILE[2].store(0, Relaxed);
+        return;
+    }
+    let gained = after.saturating_sub(before);
+    let rounds = if gained < FUTILE_RECLAIM_BYTES {
+        let seen = FUTILE[2].fetch_add(1, Relaxed) + 1;
+        if seen < FUTILE_ROUNDS as u64 {
+            return;
+        }
+        seen
+    } else {
+        FUTILE[2].store(0, Relaxed);
+        return;
+    };
+    let now = crate::host::now_ms();
+    let was = FUTILE[0].swap(now + FUTILE_BACKOFF_MS, Relaxed);
+    FUTILE[1].fetch_add(1, Relaxed);
+    if was <= now {
+        tracing::info!(
+            rounds,
+            freed_mib = gained >> 20,
+            headroom_mib = after >> 20,
+            "memory trimming gave nothing back: headroom alone is no emergency for 10 s"
+        );
+    }
+}
+
+/// For the memory line: milliseconds left of the backoff, and since the
+/// start the rounds judged futile, the backoffs begun and the samples the
+/// backoff softened.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn reclaim_backoff() -> [u64; 4] {
+    let left = FUTILE[0].load(Relaxed).saturating_sub(crate::host::now_ms());
+    [left, FUTILE[2].load(Relaxed), FUTILE[1].load(Relaxed), FUTILE[3].load(Relaxed)]
+}
+
+/// Until this many milliseconds of [`crate::host::now_ms`]: a buffer could not
+/// be made, so nothing is kept for a next ask that may not be answerable
+/// either ([`keeping_is_risky`]); since the start, how often that happened.
+static RISKY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A buffer of the PC's memory or of the card's just failed to be made: for
+/// two seconds the run keeps nothing it could give back.
+///
+/// (victory-amd eb7ca47 empties its pools on `critical_commit`, which an
+/// allocation failure sets the same way. Its other line — 1.5 GiB of commit
+/// headroom — is not one this run can use: its commit has stood at 224 MiB
+/// through a load and gone on, and freeing everything there is the churn the
+/// commit was written to stop.)
+pub(crate) fn note_allocation_failed() {
+    RISKY[0].store(crate::host::now_ms() + 2000, Relaxed);
+    RISKY[1].fetch_add(1, Relaxed);
+}
+
+/// Whether nothing should be kept right now: buffers are made as they are
+/// asked for and given back as they are dropped.
+pub(crate) fn keeping_is_risky() -> bool {
+    crate::host::now_ms() < RISKY[0].load(Relaxed)
+}
+
+/// For the memory line: allocations that failed since the start, and the
+/// milliseconds of [`keeping_is_risky`] left.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn allocation_risk() -> [u64; 2] {
+    [RISKY[1].load(Relaxed), RISKY[0].load(Relaxed).saturating_sub(crate::host::now_ms())]
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Budget {
@@ -25,7 +157,14 @@ impl Budget {
                 } else {
                     (384 * MIB, 640 * MIB)
                 };
-                (Some(physical), Some(commit), physical < phys_floor || commit < commit_floor)
+                // Nothing to be done about it: a reclaim that keeps giving
+                // nothing back only costs the frames of what it trims away,
+                // so headroom alone waits the backoff out.
+                let limited = limited_by(physical, commit, phys_floor, commit_floor, backing_off());
+                if self.system_limited && !limited {
+                    FUTILE[3].fetch_add(1, Relaxed);
+                }
+                (Some(physical), Some(commit), limited)
             }
         };
         let video = video.or(self.video);
@@ -62,6 +201,14 @@ pub(crate) fn last_sample() -> Budget {
     *LAST.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// Whether the PC's memory was short at the last sample, for a question asked
+/// thousands of times a frame ([`current`] takes a lock and asks DXGI).
+static SYSTEM_SHORT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn host_short() -> bool {
+    SYSTEM_SHORT.load(Relaxed)
+}
+
 pub(crate) fn current() -> Budget {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::coarse_ms();
@@ -72,6 +219,7 @@ pub(crate) fn current() -> Budget {
         let video = crate::host::host().and_then(|host| host.video_memory());
         let mut last = LAST.lock().unwrap_or_else(|error| error.into_inner());
         *last = last.observed(system, video);
+        SYSTEM_SHORT.store(last.system_limited, Relaxed);
         *last
     } else {
         *LAST.lock().unwrap_or_else(|error| error.into_inner())
@@ -132,6 +280,19 @@ pub(crate) fn copy_batch_bytes(maximum: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn futile_reclaim_softens_a_commit_only_shortage() {
+        let gib = 1 << 30;
+        let mib = MIB;
+        // Off (as now): commit under its floor is an emergency.
+        assert!(limited_by(4 * gib, 500 * mib, 384 * mib, 640 * mib, false));
+        // A futile round lets it stand down above the hard floor.
+        assert!(!limited_by(4 * gib, 500 * mib, 384 * mib, 640 * mib, true));
+        // Not below the floor, and not when the PC's memory itself is short.
+        assert!(limited_by(4 * gib, 200 * mib, 384 * mib, 640 * mib, true));
+        assert!(limited_by(300 * mib, 8 * gib, 384 * mib, 640 * mib, true));
+    }
 
     #[test]
     fn both_pressure_limits_require_headroom_before_reopening() {

@@ -251,8 +251,9 @@ fn display_size() -> (u32, u32) {
 }
 
 /// The highest refresh rate the host output reports for the emulated
-/// display size. The title uses it to choose its frame interval.
-fn display_refresh() -> u32 {
+/// display size. The title uses it to choose its frame interval, and our own
+/// interpolating presenter uses it to give every image a refresh of its own.
+pub(crate) fn display_refresh() -> u32 {
     static REFRESH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *REFRESH.get_or_init(|| {
         let (width, height) = display_size();
