@@ -13,13 +13,15 @@ developer or publisher.
 
 ## Does it run?
 
-Yes, through the prologue and into the playable map. The default Series S profile
-was stable at **24–28 FPS with FidelityFX frame generation** in tested open-world
-stretches on the RX 6600 reference machine below. Those stretches rendered about
-12–14 native FPS and generated about 12–14 additional FPS.
+Yes, through the prologue and into the playable map. The current Series S
+baseline averaged **about 40 displayed FPS** on the RX 6600, with **50+ FPS**
+in some parts of the map. The December 2, 2026 session used AMD analytical 4x
+frame generation and finished without a crash.
 
-All performance numbers here are self-reported measurements from one machine.
-They are not guarantees for other scenes, drivers, or systems.
+The presenter logged 38.9 combined FPS on average across 265 roughly five-second
+samples with interpolation active (10.3 native and 28.6 generated), with a
+highest sample of 55.8 combined FPS. These are DXGI-accepted presents from one
+session. The native rate and the displayed rate vary with the route and hardware.
 
 ## Verified reference machine
 
@@ -35,9 +37,11 @@ They are not guarantees for other scenes, drivers, or systems.
 
 ## Current milestone
 
-The November 28, 2026 open-world playtest used the Series S profile at
-1920×1080 borderless, Ultra Low graphics, FSR 4 Quality, frame generation and
-shader warm-up. Streaming and scene complexity still affect frame rate.
+The December 2, 2026 baseline uses Full HD borderless, Series S, Ultra Low,
+FSR 4 Quality, AMD analytical 4x frame generation and shader warm-up. Texture
+uploads ahead of use and partial mip uploads are enabled. Compacted texture
+array views now use the host texture's mip indices, and reserved textures
+keep their full mip layout. GPU keep-awake and the small-buffer pool are off.
 
 A controlled A/B with the same save and settings confirmed
 `VICTORY_INPLACE=2` as the default: in-place title buffers produced **2–3 more
@@ -56,14 +60,14 @@ off was the faster arm in two isolated A/B, ~19–22% µs/draw better). This is 
 validated stable baseline; `VICTORY_LIST_VIEWS` was left at its default (isolated A/B
 was a median-vs-tail trade, not a clean win).
 
-The December 1, 2026 playtest is the **validated stable base**: 33 minutes in the
+The December 1, 2026 playtest established the earlier 2x baseline: 33 minutes in the
 map at 1920×1080 borderless, Series S, FSR 4 Quality, FidelityFX frame generation
 at 2× through the SDK's own swap-chain proxy, the title's middle quality preset
 applied, `VICTORY_PRESSURE_COUNT=1`, and `VICTORY_LOG=off` so nothing was
 measured inside the frame loop. No crash, no device removal, and the picture was
 kept on sight rather than on a number.
 
-## December 1, 2026 evening: the run the profile defaults to, and the crash it fixed
+## Earlier descriptor and streaming fixes
 
 The later runs of the same day broke twice over. The title was removed from the
 device after 3 to 12 minutes — `device removed: O aplicativo fez uma chamada
@@ -94,7 +98,7 @@ The run that says so is `dark-g2-hd-20261201-213246`: 2× frame generation, Full
 borderless, Series S, the title's middle preset, `VICTORY_LOG=off`,
 `VICTORY_D3D12_DRED=faults`, from `target/fg-paced` at SHA-256
 `5274372173ad35d4`. Textures and the world were back to normal on sight, and the
-play is what the profile below is set to.
+play established the earlier 2x profile.
 
 What that run changed is how the title's settings get applied, rather than which
 switches are on. `scripts/set-quality-graphics.ps1` printed the settings it
@@ -123,14 +127,14 @@ of physical RAM free by the end. That is the four promoted donor levers doing wh
 they were ported for, and the reason the Full HD profile copies textures with one
 mipmap level left out rather than two.
 
-Frame generation requires the signed AMD FidelityFX SDK 2.4 directory: when
+The FidelityFX profile uses the signed AMD SDK 2.4 directory. When
 calling the low-level `_play-perf-lab.ps1` launcher directly, pass
 `VICTORY_FFX_DIR` in `-More`; `scripts\play.ps1 -FidelityFxDir <path>` sets it for
 the normal profile. Without it the runtime logs
 `ffx: set VICTORY_FFX_DIR to load frame generation` and no generated frames are
 produced.
 
-| Metric | Result in tested gameplay stretches |
+| Metric | Result in the earlier 2x gameplay stretches |
 |---|---:|
 | Native frame rate | About 12–14 FPS |
 | Generated frame rate | About 12–14 FPS |
@@ -185,104 +189,94 @@ implementation and the meaning of each `VICTORY_...` switch.
 - 24 GB RAM was used for the RX 6600 baseline; **32 GB is recommended** for
   additional headroom during streaming and loading.
 
-## Build and run
+## Reproduce the AMD 4x run
 
-Three commands, and the title is up with the profile this fork is played and
-judged with — 2× frame generation, 1920×1080 borderless, Series S, device-removed
-fault data on, per-frame logging off:
+Run these steps in PowerShell from the repository root. Install Rust with
+rustup, Python 3 with the Windows `py` launcher, and Visual Studio 2022 Build
+Tools with **Desktop development with C++**, the Windows SDK and CMake tools.
+
+### 1. Configure your title and save paths
 
 ```powershell
 git clone https://github.com/darksidexc/Dark-Victory-RX6600-I714700KF-VI.git
 cd Dark-Victory-RX6600-I714700KF-VI
-copy victory.example.toml victory.toml
-# Edit victory.toml and set game_dir, cache_dir, and data_dir for your machine.
+Copy-Item .\victory.example.toml .\victory.toml
+notepad .\victory.toml
+```
 
-# The binary the judged run is played with.
-cargo build --locked --profile diag -p victory --target-dir target/fg-paced
+Set `game_dir` to the folder containing your title and its archives. Set
+`data_dir` to a persistent folder for saves and settings. Keep both outside
+the clone. You can leave `cache_dir` unset to use the default shader cache.
 
-# The same with the diagnostics in it, for when something has to be named:
-# DRED fault data, the copystat counts, the per-frame lines.
+### 2. Build the AMD provider and VIctory
+
+Download the **Minimal package** from the AMD release and extract it to a
+folder of your choice. `$sdk` should point to the extracted folder containing
+`Kits/FidelityFX`. The script compiles the 4x provider from the public SDK source,
+checks all three generated surfaces on D3D12, and installs the DLL locally.
+[AMD FidelityFX SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v2.4.0)
+
+```powershell
+$sdk = 'D:\SDKs\FidelityFX-SDK-2.4.0'
+$signed = Join-Path $sdk 'Kits\FidelityFX\signedbin'
+.\scripts\fidelityfx\build-batch.ps1 -SdkRoot $sdk
 cargo build --locked --profile diag --features diagnostics -p victory --target-dir target/fg-visual
-
-# Run it. -Exe is your own copy of the title; nothing in this repository is one.
-.\scripts\play.ps1 -Exe '<path-to-your-title-executable>'
 ```
 
-`scripts\play.ps1` is the whole configuration: it resolves the FidelityFX SDK, the
-build to start, and the switches, and prints what it picked with `-PrepareOnly`
-without touching the GPU. To check that you got the judged profile, ask it —
-`frame_generation_multiplier_requested` should read `2` and `in_place` `2`:
+### 3. Select the save's settings and start
+
+Set `$exe` to your own title executable. If this is your first run, launch
+once without `-SettingsFile`, enter the title, and exit so it can write
+`settings.xml`. Find the active file under the `data_dir` you configured.
 
 ```powershell
-.\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -PrepareOnly
+$exe = 'D:\victory-data\game\your-title.exe'
+# First run only, if the title has no settings file yet
+.\scripts\play.ps1 -Exe $exe -FidelityFxDir $signed
+Get-ChildItem 'D:\victory-data\data' -Recurse -Filter settings.xml |
+    Select-Object FullName, LastWriteTime
 ```
 
-What the profile carries, and what to reach for when it goes wrong:
-
-| Situation | Command | What changes |
-|---|---|---|
-| The judged run | `.\scripts\play.ps1 -Exe '<exe>'` | 2×, Full HD borderless, Series S, `VICTORY_D3D12_DRED=faults`, logging off |
-| Something has to be read out of the play | add `-FrameLog` | the per-frame lines, which cost milliseconds inside the loop |
-| A command has to be named | add `-More @{VICTORY_D3D12_DRED='light'}` | breadcrumbs per command on top of the fault address (slower; run it from `target/fg-visual`) |
-| The picture or the rate is wrong and you want the baseline back | add `-Safe` | the newer, faster ways of ours, off one by one |
-| You want the title's own presentation | add `-Native` | original path, no interpolation of ours |
-| You want the sharpest textures the card can hold | add `-More @{VICTORY_PRESSURE_LEVELS='0'}` | no level is left out of a first texture copy (the Full HD profile leaves one out) |
-| You want the capped descriptor round back to measure it | add `-More @{VICTORY_HEAP_SYNC_TAIL='2'}` | 2 ms of unbound heaps per round, the setting that flicked the textures |
-
-The fault data is the cheap half of the diagnostics: `faults` keeps only the
-address a removed device died on and which allocation owns it, and costs next to
-nothing, so it stays on while the title is played. The build has to have
-`--features diagnostics` in it for the word to mean anything — that is what
-`target/fg-visual` is for.
-
-The old path, for a machine that wants the settings file written first:
+Use the file associated with the save you will play. The launcher applies
+the Ultra Low settings and FSR Quality to that file. Back it up if you want
+to keep your own graphics settings.
 
 ```powershell
-cargo build --locked --profile diag -p victory --features diagnostics --target-dir target/fg-paced
-.\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -SettingsFile '<path-to-session-settings.xml>'
+$settings = 'D:\victory-data\data\<title-id>\storage\settings\settings.xml'
+$play = @{
+    Exe = $exe
+    FidelityFxDir = $signed
+    SettingsFile = $settings
+}
+.\scripts\play.ps1 @play -PrepareOnly
+.\scripts\play.ps1 @play
 ```
 
-The Series S performance profile defaults to Full HD borderless,
-shader warm-up, Stage 3 submission, **in-place title buffers
-(`VICTORY_INPLACE=2` by default)**, recorded buffer dependencies, texture prefetch
-and partial texture uploads. This is the tested pacing and streaming baseline
-from November 29, 2026. It leaves GPU keep-awake off and requests FSR 4 with 2×
-frame generation when the signed AMD SDK 2.4 is available. Pass the session's
-settings XML under the configured
-`data_dir` with `-SettingsFile` to apply Ultra Low graphics and FSR Quality. For
-the stable base instead, leave `-SettingsFile` out and raise the session file
-once beforehand:
+`-PrepareOnly` should show `target\fg-visual\diag\victory.exe`,
+`frame_generation_multiplier_requested: 4`, a path in
+`frame_generation_batch_dll`, and `ultra_low`, `borderless` and
+`warm_shaders` set to true. A missing batch DLL selects the signed AMD 2x
+swapchain at runtime.
+
+To reproduce the reference session's capture, run the same command with the
+following option. Once gameplay starts, look for
+`FidelityFX analytical 4x recorded` and the separate `real_fps` and
+`generated_fps` fields. Menus can present only native frames.
 
 ```powershell
-.\scripts\set-quality-graphics.ps1 -SettingsFile '<path-to-session-settings.xml>'
+.\scripts\play.ps1 @play -More @{
+    VICTORY_D3D12_DRED = 'light'
+    VICTORY_LOG = 'warn,victory_gpu::framegen=info,victory_gpu::host::multi=info,victory_gpu::upscale=info'
+} *>&1 | Tee-Object -FilePath "$env:TEMP\victory-4x.log"
 ```
 
-Pass
-`-FidelityFxDir <path-to-signedbin>` to select your SDK installation.
-`-Native` selects the original path, `-NoFrameGeneration` keeps
-FidelityFX upscaling active, and `-Windowed` opens a window up to 1600×900.
-`-ConsoleProfile series-x` changes only what the title is told about the machine;
-the levers and the upscaler stay the same. See
-[the FidelityFX setup](docs/fidelityfx.md).
-
-For the Dark Full HD/fullscreen profile:
-
-```powershell
-.\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -Fullscreen
-```
-
-Use `scripts\play.ps1 -Safe` when diagnosing a new problem. Ray tracing is opt-in
-with `-RayTracing`; the validated Dark baseline keeps it off.
-
-Before the first run, shader and pipeline preparation can be done ahead of time:
-
-```powershell
-.\target\fg-paced\diag\victory.exe shaders '<path-to-shader-archives>'
-.\target\fg-paced\diag\victory.exe warm --used
-```
-
-Upstream command reference:
-[docs/README-fxceless.md](docs/README-fxceless.md).
+Normal launches default to fault-only DRED and keep frame logs off. Other
+options include `-More @{VICTORY_FRAMEGEN_MULTIPLIER='2'}` for AMD 2x,
+`-NoFrameGeneration` for FSR 4 without interpolation, `-Native` for the title's
+original display path, and `-Safe` for troubleshooting. Exclusive fullscreen
+is available with `-Fullscreen`. The reference uses borderless for frame
+generation. See [FidelityFX setup](docs/fidelityfx.md) and the
+[upstream command reference](docs/README-fxceless.md).
 
 ## Known limitations
 
