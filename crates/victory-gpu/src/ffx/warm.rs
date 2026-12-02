@@ -40,14 +40,29 @@ pub(super) fn run(api: &Api, context: *mut *mut c_void, desc: CreateUpscale, pro
     {
         return;
     }
-    // The synthetic frame is sized and configured for our Series S profile.
+    // The synthetic frame takes the sizes the title asks for. They used to be
+    // written down as one profile (1280x720 into 1920x1080), but the render
+    // scale is now a switch of that same profile (`VICTORY_FSR_SCALE`, applied
+    // to the title's own constant in apps/victory/src/fsr_scale.rs), and the
+    // title reports the product here. Skipping the warm-up on a size we have
+    // not seen is the expensive mistake: every shader of the upscaler then
+    // compiles inside the first frames of play, which is the stutter the
+    // warm-up exists to keep out of them. So: any size that is a real picture
+    // no bigger than the one it is upscaled into, and no bigger than the card
+    // we are willing to spend a synthetic frame on.
     const PROFILE_FLAGS: u32 = (1 << 0) | (1 << 3) | (1 << 5);
-    if desc.flags != PROFILE_FLAGS
-        || desc.max_render != [1280, 720]
-        || desc.max_upscale != [1920, 1080]
-        || ram_headroom().is_none_or(|capacity| capacity < 2 << 30)
-    {
-        tracing::info!("ffx: startup warm-up skipped for context settings or memory headroom");
+    let sized = desc.max_render.iter().all(|&n| n != 0)
+        && desc.max_upscale.iter().all(|&n| n != 0)
+        && desc.max_upscale.iter().all(|&n| n <= 3840)
+        && desc.max_render[0] <= desc.max_upscale[0]
+        && desc.max_render[1] <= desc.max_upscale[1];
+    if desc.flags != PROFILE_FLAGS || !sized || ram_headroom().is_none_or(|c| c < 2 << 30) {
+        tracing::info!(
+            render = ?desc.max_render,
+            upscale = ?desc.max_upscale,
+            flags = desc.flags,
+            "ffx: startup warm-up skipped for context settings or memory headroom"
+        );
         return;
     }
     let Some(host) = host() else { return };

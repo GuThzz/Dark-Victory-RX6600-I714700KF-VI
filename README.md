@@ -63,6 +63,39 @@ applied, `VICTORY_PRESSURE_COUNT=1`, and `VICTORY_LOG=off` so nothing was
 measured inside the frame loop. No crash, no device removal, and the picture was
 kept on sight rather than on a number.
 
+## December 1, 2026 evening: the run the profile defaults to, and the crash it fixed
+
+The later runs of the same day broke twice over. The title was removed from the
+device after 3 to 12 minutes — `device removed: O aplicativo fez uma chamada
+inválida (0x887A0001)` — and the picture went with it: patches of the world and
+of the character turned **black**, or showed **another texture's bytes, huge,
+appearing and flicking away**.
+
+It was the descriptor sweep, not memory. A submission asks for a round over the
+shader-visible heaps, and the round used to mirror the records of every one of
+them. The day's speed work capped the part of the round that covers the heaps
+that submission does not bind at 2 ms (`VICTORY_HEAP_SYNC_TAIL`, 2 ms when
+unset) and pushed the rest to a later round; with some 37 rounds a frame, the
+later round hardly ever reached them. A slot then kept the descriptor it had
+before, or had none at all: black where the host view was never made, another
+texture's picture where it was made from the wrong record, and — which is what
+removed the device — a descriptor range that was never initialized. The layer
+names it: *"All descriptors of descriptor ranges declared STATIC
+(not-DESCRIPTORS_VOLATILE) in a root signature must be initialized prior to being
+set on the command list"*. The retail driver has no such courtesy.
+
+The cap is off by default: every round sweeps every heap again, with the heaps a
+submission binds done first, so the submitting thread still waits only for those
+and the 3 to 13 ms it used to wait for records that had not changed do not come
+back. `VICTORY_HEAP_SYNC_TAIL=<ms>` keeps the capped round available as an
+experiment, and `=0` leaves the unbound heaps to the rounds that wait for nothing.
+
+The run that says so is `dark-g2-hd-20261201-213246`: 2× frame generation, Full HD
+borderless, Series S, the title's middle preset, `VICTORY_LOG=off`,
+`VICTORY_D3D12_DRED=faults`, from `target/fg-paced` at SHA-256
+`5274372173ad35d4`. Textures and the world were back to normal on sight, and the
+play is what the profile below is set to.
+
 What that run changed is how the title's settings get applied, rather than which
 switches are on. `scripts/set-quality-graphics.ps1` printed the settings it
 intended to raise and never wrote them (no `SetAttribute` call anywhere), so every
@@ -154,12 +187,57 @@ implementation and the meaning of each `VICTORY_...` switch.
 
 ## Build and run
 
+Three commands, and the title is up with the profile this fork is played and
+judged with — 2× frame generation, 1920×1080 borderless, Series S, device-removed
+fault data on, per-frame logging off:
+
 ```powershell
 git clone https://github.com/darksidexc/Dark-Victory-RX6600-I714700KF-VI.git
 cd Dark-Victory-RX6600-I714700KF-VI
 copy victory.example.toml victory.toml
 # Edit victory.toml and set game_dir, cache_dir, and data_dir for your machine.
 
+# The binary the judged run is played with.
+cargo build --locked --profile diag -p victory --target-dir target/fg-paced
+
+# The same with the diagnostics in it, for when something has to be named:
+# DRED fault data, the copystat counts, the per-frame lines.
+cargo build --locked --profile diag --features diagnostics -p victory --target-dir target/fg-visual
+
+# Run it. -Exe is your own copy of the title; nothing in this repository is one.
+.\scripts\play.ps1 -Exe '<path-to-your-title-executable>'
+```
+
+`scripts\play.ps1` is the whole configuration: it resolves the FidelityFX SDK, the
+build to start, and the switches, and prints what it picked with `-PrepareOnly`
+without touching the GPU. To check that you got the judged profile, ask it —
+`frame_generation_multiplier_requested` should read `2` and `in_place` `2`:
+
+```powershell
+.\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -PrepareOnly
+```
+
+What the profile carries, and what to reach for when it goes wrong:
+
+| Situation | Command | What changes |
+|---|---|---|
+| The judged run | `.\scripts\play.ps1 -Exe '<exe>'` | 2×, Full HD borderless, Series S, `VICTORY_D3D12_DRED=faults`, logging off |
+| Something has to be read out of the play | add `-FrameLog` | the per-frame lines, which cost milliseconds inside the loop |
+| A command has to be named | add `-More @{VICTORY_D3D12_DRED='light'}` | breadcrumbs per command on top of the fault address (slower; run it from `target/fg-visual`) |
+| The picture or the rate is wrong and you want the baseline back | add `-Safe` | the newer, faster ways of ours, off one by one |
+| You want the title's own presentation | add `-Native` | original path, no interpolation of ours |
+| You want the sharpest textures the card can hold | add `-More @{VICTORY_PRESSURE_LEVELS='0'}` | no level is left out of a first texture copy (the Full HD profile leaves one out) |
+| You want the capped descriptor round back to measure it | add `-More @{VICTORY_HEAP_SYNC_TAIL='2'}` | 2 ms of unbound heaps per round, the setting that flicked the textures |
+
+The fault data is the cheap half of the diagnostics: `faults` keeps only the
+address a removed device died on and which allocation owns it, and costs next to
+nothing, so it stays on while the title is played. The build has to have
+`--features diagnostics` in it for the word to mean anything — that is what
+`target/fg-visual` is for.
+
+The old path, for a machine that wants the settings file written first:
+
+```powershell
 cargo build --locked --profile diag -p victory --features diagnostics --target-dir target/fg-paced
 .\scripts\play.ps1 -Exe '<path-to-your-title-executable>' -SettingsFile '<path-to-session-settings.xml>'
 ```
@@ -211,7 +289,9 @@ Upstream command reference:
 - The translation layer remains memory-heavy; 24 GB is enough for the measured
   baseline but leaves limited commit headroom during loading.
 - Heavy scenes and streaming can still reduce frame rate well below the target.
-- Some outdoor geometry and streamed textures can flicker or appear late.
+- Streamed textures can still appear late while the title loads them; they no
+  longer flicker or show another texture's picture, which was the descriptor
+  sweep leaving records unmirrored (December 1, 2026, above).
 - Indoor areas can be too dark without the optional ray-tracing path.
 - A new driver or build can stutter while pipelines are created.
 - Full HD scene-buffer dimensions are logged because output size alone does not

@@ -4,6 +4,15 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// One switch of the profile lives in the title's own bytes: the render scale
+/// it multiplies its picture by (`VICTORY_FSR_SCALE`). Patched here, on the
+/// copy of the image that is about to be mapped, because the constant sits in
+/// a read-only section and the engine sizes colour, depth, motion vectors and
+/// jitter from its product.
+#[cfg(windows)]
+#[path = "fsr_scale.rs"]
+mod fsr_scale;
+
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
 
@@ -54,14 +63,29 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
+    // Before the hash is printed and the copy is written: the patched bytes
+    // are the program the title will run, and the original hash still says
+    // which build they came from.
+    #[cfg(windows)]
+    let scaled = fsr_scale::apply(&mut prepared, console)?;
+    #[cfg(not(windows))]
+    let scaled: Option<f32> = None;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
+    // A different program needs a different cache: `load` names the copy after
+    // the hash of the *original* bytes, so the stock image and a re-scaled one
+    // would be one file holding two builds, and whichever process was up first
+    // would have it mapped while the other rewrote it.
+    let cache = match scaled {
+        None => "images".to_string(),
+        Some(scale) => format!("images/scaled-{}", (scale * 1_000_000.0).round() as u32),
+    };
+    let images = cfg.cache_subdir(&cache)?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes

@@ -2544,6 +2544,13 @@ impl State {
                     tracing::warn!(
                         first_level = first,
                         blocks_shown_elsewhere = elsewhere.len(),
+                        // Of those pages, how many are shown in more views than
+                        // are guarded together, and whether any block of the
+                        // texture is read-only by our hand at all: a write
+                        // through a view left writable is what no asking can
+                        // tell of, and these are the textures the looks catch.
+                        blocks_of_many_views = crate::inplace::beyond_views(at as usize & !0xffff, (at + len) as usize),
+                        guarded = crate::watch::guarded(at as usize, (at + len) as usize),
                         slot = index,
                         address = format_args!("{at:#x}"),
                         bytes = len,

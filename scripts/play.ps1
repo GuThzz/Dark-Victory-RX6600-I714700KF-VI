@@ -7,6 +7,8 @@
 # -Windowed     use a decorated window up to 1600x900
 # -Native       use the original presentation and upscaling path
 # -NoFrameGeneration   keep FidelityFX upscaling and disable interpolation
+# -FrameLog   the per-frame log lines, for when something has to be read out of
+#             a play; off by default because they cost milliseconds in the loop
 # -FidelityFxDir       AMD SDK 2.4 signedbin folder if installed elsewhere
 # -WarmShaders  warm up to 128 previously used pipelines before running
 # -SettingsFile apply Ultra Low and FSR Quality to the supplied session settings.xml
@@ -29,6 +31,7 @@ param(
     [switch]$WarmShaders = $true,
     [switch]$Native,
     [switch]$NoFrameGeneration,
+    [switch]$FrameLog,
     [switch]$PrepareOnly,
     [ValidateSet('auto', 'fsr3', 'fsr4')][string]$Upscaler = 'fsr4',
     [string]$FidelityFxDir,
@@ -43,9 +46,26 @@ $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
     VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
-    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
+    VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_SKIP_PIPELINES = 'none'
+    # The faulting address and the allocation it lies in, and nothing else: no
+    # breadcrumbs, no markers, no texts, so it costs next to nothing and stays on
+    # while the title is played (`VICTORY_D3D12_DRED=faults`; `light` adds the
+    # breadcrumbs and is what to ask for when a command has to be named).
+    VICTORY_D3D12_DRED = 'faults'
 }
 if (!$performanceProfile) { $settings.VICTORY_AMBIENT_HISTORY_LIMIT = '0' }
+# Only the levels a texture changed in go up through the PCIe, and only the levels
+# the title wrote to are read out of title memory. A texture whose levels the card
+# had no room for is told apart the same way: the levels that are not the title's
+# are zeros of ours, and they go up once instead of at every list. All three are on
+# in the code; the slower ways are what -Safe and -Native fall back to, and the
+# first thing to try when a texture looks stale (the resource log's
+# incremental_texture_upload_* and texture refreshes lines say how much they carry).
+if (!$performanceProfile) {
+    $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS = '0'
+    $settings.VICTORY_TEXTURE_DIRTY_SPANS = '0'
+    $settings.VICTORY_TEXTURE_HELD_LEVELS = '0'
+}
 if ($Windowed) { $settings.VICTORY_WINDOW_MAX = '1600x900' }
 if ($Safe) {
     $settings.VICTORY_GPU_UPLOAD_CONSTANTS = '0'
@@ -78,12 +98,17 @@ if ($performanceProfile) {
     # the page's views, the pre-optimization path - was the faster arm both times (2026-11-30).
     $settings.VICTORY_OPEN_ONE_VIEW = '0'
     $settings.VICTORY_UPLOAD_AHEAD = '1'
-    $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS = '1'
     $settings.VICTORY_PASS_TIMING = '0'
     $settings.VICTORY_FRAME_SAMPLES = '0'
     $settings.VICTORY_PIPELINE_BOOK = '0'
     $settings.VICTORY_MEMORY_MAP = '0'
-    $settings.VICTORY_LOG = 'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info,victory_gpu::ffx=info'
+    # The frame line is read out of the loop it measures: the run this profile
+    # was judged with had it off. `-FrameLog` asks for it back.
+    $settings.VICTORY_LOG = if ($FrameLog) {
+        'warn,victory_gpu::host=info,victory_gpu::resource_usage=info,victory_gpu::pipeline_completeness=info,victory_gpu::framegen=info,victory_gpu::framegen::external=info,victory_gpu::upscale=info,victory_gpu::ffx=info'
+    } else {
+        'off'
+    }
     $settings.VICTORY_CARD_BUFFERS_MB = '768'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '4096'
     $settings.VICTORY_CARD_SMALL_MB = '256'
@@ -129,6 +154,11 @@ if (($performanceProfile -or !(Test-Path -LiteralPath $victory -PathType Leaf)) 
     (Test-Path -LiteralPath $validatedBuild -PathType Leaf)) {
     $victory = $validatedBuild
 }
+$visualBuild = Join-Path $PSScriptRoot "..\target\fg-visual\$Build\victory.exe"
+if ($performanceProfile -and $settings.VICTORY_FRAMEGEN -eq '1' -and
+    $settings.VICTORY_FRAMEGEN_MULTIPLIER -eq '3' -and (Test-Path -LiteralPath $visualBuild -PathType Leaf)) {
+    $victory = $visualBuild
+}
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
 if ($SettingsFile) { $SettingsFile = (Resolve-Path -LiteralPath $SettingsFile -ErrorAction Stop).Path }
@@ -155,7 +185,7 @@ if ($PrepareOnly) {
         in_place = $settings.VICTORY_INPLACE
         recorded_buffers = $settings.VICTORY_RECORDED_BUFFERS -eq '1'
         upload_ahead = $settings.VICTORY_UPLOAD_AHEAD -eq '1'
-        partial_texture_uploads = $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS -eq '1'
+        partial_texture_uploads = $settings.VICTORY_PARTIAL_TEXTURE_UPLOADS -ne '0'
         settings_file = $SettingsFile
         ultra_low = [bool]($performanceProfile -and $SettingsFile)
         borderless = $settings.VICTORY_BORDERLESS -eq '1' -and $settings.VICTORY_FULLSCREEN -ne '1'

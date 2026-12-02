@@ -530,6 +530,29 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
+/// How many of the 64 KiB pages of `[start, end)` the title shows in more
+/// views than [`crate::watch::MANY_VIEWS`]: those are guarded at every view by
+/// itself, and a write through one of the others comes to no fault at any of
+/// them — which is what `VICTORY_HEAP_RECHECK`'s looks are for
+/// (`crate::watch::view_guard`, [`shown_elsewhere`]).
+pub(crate) fn beyond_views(start: usize, end: usize) -> usize {
+    let v = views();
+    let mut past = 0;
+    if start >= end || v.pages_twice == 0 {
+        return past;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            if v.pages.get(&(section, offset + (page - base) as u64)).is_some_and(|shown| shown.len() > crate::watch::MANY_VIEWS) {
+                past += 1;
+            }
+        }
+    }
+    past
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
